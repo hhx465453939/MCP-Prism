@@ -112,6 +112,7 @@ pub async fn serve(config: AppConfig) -> AppResult<()> {
         .map_err(|err| AppError::Config(err.to_string()))?;
     let app_runtime = AppRuntime::from_config(config.clone())?;
     app_runtime.stdio.init(&config).await; // 拉起 stdio 型 MCP provider（透传工具）
+    app_runtime.service.init_remote_tools().await; // CHG-20261124: 索引远程 MCP 工具（tools/list 保真）
     let runtime: SharedRuntime = Arc::new(RwLock::new(app_runtime));
     let state = Arc::new(AppState {
         runtime,
@@ -157,6 +158,7 @@ pub async fn run_stdio(mut config: AppConfig) -> AppResult<()> {
     }
     let runtime = AppRuntime::from_config(config.clone())?;
     runtime.stdio.init(&config).await; // 拉起 stdio 型 MCP provider（透传工具）
+    runtime.service.init_remote_tools().await; // CHG-20261124: 索引远程 MCP 工具（tools/list 保真）
     let revocations = RevocationRegistry::new();
     let stdin = BufReader::new(tokio::io::stdin());
     let mut lines = stdin.lines();
@@ -183,7 +185,7 @@ pub async fn run_stdio(mut config: AppConfig) -> AppResult<()> {
         };
 
         if let Some(response) =
-            process_jsonrpc_request(&runtime, &revocations, request, None).await?
+            process_jsonrpc_request(&runtime, &revocations, request, None, None).await?
         {
             stdout
                 .write_all(format!("{}\n", serde_json::to_string(&response)?).as_bytes())
@@ -234,6 +236,10 @@ fn build_router(state: SharedState) -> Router {
         .route("/api/v1/admin/keys", get(admin_keys))
         .route("/api/v1/admin/cache", get(admin_cache))
         .route("/mcp", post(mcp_endpoint))
+        // CHG-20261124 AC-9：按 provider 划分的作用域端点。openclaw 的寻址口径是
+        // `server → tool`（工具名不带命名空间），收敛到单一 `/mcp` 会让全部工具改名。
+        // 静态段路由（/mcp/ws、/mcp/sse）优先于本动态段匹配。
+        .route("/mcp/{provider}", post(mcp_provider_endpoint))
         .route("/mcp/ws", get(mcp_websocket))
         .route("/mcp/sse", get(mcp_sse))
         .route("/mcp/message/{session_id}", post(mcp_sse_message))
@@ -543,7 +549,45 @@ async fn mcp_endpoint(
     Json(request): Json<JsonRpcRequest>,
 ) -> impl IntoResponse {
     match authorize(&headers, &state).await {
-        Ok(_claims) => match handle_mcp_request(&state, request, language_hint(&headers)).await {
+        Ok(_claims) => {
+            match handle_mcp_request(&state, request, language_hint(&headers), None).await {
+                Ok(Some(response)) => (StatusCode::OK, Json(response)).into_response(),
+                Ok(None) => StatusCode::NO_CONTENT.into_response(),
+                Err(error) => (
+                    error.status_code(),
+                    Json(JsonRpcResponse::err(None, -32000, error.to_string())),
+                )
+                    .into_response(),
+            }
+        }
+        Err(error) => (
+            error.status_code(),
+            Json(JsonRpcResponse::err(None, -32001, error.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+/// CHG-20261124 AC-9：`/mcp/{provider}` 作用域端点。
+///
+/// 与 `/mcp` 聚合端点的差别仅在 `tools/list`（只回该 provider 工具、去掉 `{id}__` 前缀）
+/// 与 `tools/call`（可传原始工具名，服务端补前缀路由）。这样 mcporter 里每个旧条目
+/// 只需把 `command/args` 换成 `url`，**server 名与工具名都保持不变**。
+async fn mcp_provider_endpoint(
+    State(state): State<SharedState>,
+    Path(provider): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<JsonRpcRequest>,
+) -> impl IntoResponse {
+    match authorize(&headers, &state).await {
+        Ok(_claims) => match handle_mcp_request(
+            &state,
+            request,
+            language_hint(&headers),
+            Some(provider.as_str()),
+        )
+        .await
+        {
             Ok(Some(response)) => (StatusCode::OK, Json(response)).into_response(),
             Ok(None) => StatusCode::NO_CONTENT.into_response(),
             Err(error) => (
@@ -606,7 +650,7 @@ async fn mcp_sse_message(
     Json(request): Json<JsonRpcRequest>,
 ) -> AppResult<StatusCode> {
     let _claims = authorize(&headers, &state).await?;
-    if let Some(response) = handle_mcp_request(&state, request, language_hint(&headers)).await? {
+    if let Some(response) = handle_mcp_request(&state, request, language_hint(&headers), None).await? {
         state.sse_hub.send(&session_id, response).await?;
     }
     Ok(StatusCode::ACCEPTED)
@@ -620,7 +664,7 @@ async fn handle_websocket(mut socket: WebSocket, state: SharedState) {
         match message {
             Message::Text(text) => {
                 let response = match serde_json::from_str::<JsonRpcRequest>(&text) {
-                    Ok(request) => handle_mcp_request(&state, request, None)
+                    Ok(request) => handle_mcp_request(&state, request, None, None)
                         .await
                         .map_err(|error| JsonRpcResponse::err(None, -32000, error.to_string())),
                     Err(error) => Ok(Some(JsonRpcResponse::err(None, -32700, error.to_string()))),
@@ -662,6 +706,7 @@ async fn handle_mcp_request(
     state: &SharedState,
     request: JsonRpcRequest,
     accept_language: Option<String>,
+    scope: Option<&str>,
 ) -> AppResult<Option<JsonRpcResponse>> {
     let runtime = state.runtime.read().await;
     process_jsonrpc_request(
@@ -669,6 +714,7 @@ async fn handle_mcp_request(
         &state.revocations,
         request,
         accept_language.as_deref(),
+        scope,
     )
     .await
 }
@@ -678,6 +724,7 @@ async fn process_jsonrpc_request(
     revocations: &RevocationRegistry,
     request: JsonRpcRequest,
     accept_language: Option<&str>,
+    scope: Option<&str>,
 ) -> AppResult<Option<JsonRpcResponse>> {
     let id = request.id.clone();
 
@@ -693,7 +740,10 @@ async fn process_jsonrpc_request(
                         "streaming": {},
                         "resources": {"listChanged": false}
                     },
-                    "serverInfo": {"name": "mcp-prism", "version": env!("CARGO_PKG_VERSION")},
+                    "serverInfo": {"name": match scope {
+                        Some(scope) => format!("mcp-prism:{scope}"),
+                        None => "mcp-prism".to_string(),
+                    }, "version": env!("CARGO_PKG_VERSION")},
                     "instructions": initialize_instructions(&providers, &request.params, accept_language)
                 }),
             )
@@ -701,11 +751,42 @@ async fn process_jsonrpc_request(
         "notifications/initialized" => return Ok(None),
         "ping" => JsonRpcResponse::ok(id, json!({})),
         "tools/list" => {
-            let mut tools = tool_definitions(&runtime.service.provider_catalog());
-            if let Some(array) = tools.as_array_mut() {
-                array.extend(runtime.stdio.tool_definitions().await);
-            }
-            JsonRpcResponse::ok(id, json!({"tools": tools}))
+            // CHG-20261124 AC-9：作用域端点只暴露该 provider 的工具，且去掉 `{id}__` 前缀，
+            // 使 openclaw 侧「server 名 + 原始工具名」的寻址方式零改动。
+            let scoped_tools: Vec<Value> = match scope {
+                Some(scope) => {
+                    let prefix = format!("{scope}__");
+                    let mut all = runtime.stdio.tool_definitions().await;
+                    all.extend(runtime.service.remote_tool_definitions().await);
+                    let mut tools: Vec<Value> = Vec::new();
+                    for mut tool in all {
+                        let name = match tool.get("name").and_then(|value| value.as_str()) {
+                            Some(name) if name.starts_with(&prefix) => {
+                                name[prefix.len()..].to_string()
+                            }
+                            _ => continue,
+                        };
+                        tool["name"] = json!(name);
+                        tools.push(tool);
+                    }
+                    if tools.is_empty() {
+                        return Err(AppError::Validation(format!(
+                            "unknown MCP provider scope: {scope}"
+                        )));
+                    }
+                    tools
+                }
+                None => {
+                    let mut merged = tool_definitions(&runtime.service.provider_catalog());
+                    if let Some(array) = merged.as_array_mut() {
+                        array.extend(runtime.stdio.tool_definitions().await);
+                        // CHG-20261124: 远程 MCP 原始工具一并暴露（name/description/inputSchema 保真）
+                        array.extend(runtime.service.remote_tool_definitions().await);
+                    }
+                    merged.as_array().cloned().unwrap_or_default()
+                }
+            };
+            JsonRpcResponse::ok(id, json!({"tools": scoped_tools}))
         }
         "resources/list" => JsonRpcResponse::ok(
             id,
@@ -722,18 +803,23 @@ async fn process_jsonrpc_request(
             JsonRpcResponse::ok(id, result)
         }
         "tools/call" => {
-            let name = request
+            let raw_name = request
                 .params
                 .get("name")
                 .and_then(|value| value.as_str())
                 .ok_or_else(|| AppError::Validation("tool name is required".to_string()))?;
+            // 作用域端点允许模型传原始工具名，这里补回命名空间前缀再路由。
+            let name = match scope {
+                Some(scope) if !raw_name.contains("__") => format!("{scope}__{raw_name}"),
+                _ => raw_name.to_string(),
+            };
             let arguments = request
                 .params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            let tool_result = process_tool_call(runtime, revocations, name, arguments).await?;
+            let tool_result = process_tool_call(runtime, revocations, &name, arguments).await?;
             JsonRpcResponse::ok(
                 id,
                 json!({
@@ -808,6 +894,20 @@ async fn process_tool_call(
             let key = runtime.service.invalidate(&payload.request).await?;
             Ok(json!({"invalidated_key": key}))
         }
+        "remote_mcp_call" => {
+            #[derive(serde::Deserialize)]
+            struct RemoteMcpCallInput {
+                server: String,
+                tool: String,
+                #[serde(default)]
+                arguments: Value,
+            }
+            let payload = serde_json::from_value::<RemoteMcpCallInput>(arguments)?;
+            Ok(runtime
+                .service
+                .remote_mcp_call(&payload.server, &payload.tool, payload.arguments)
+                .await?)
+        }
         _ if name.starts_with("search_") => {
             let provider_id = name.trim_start_matches("search_").to_string();
             let mut search_request = serde_json::from_value::<UnifiedSearchRequest>(arguments)?;
@@ -819,6 +919,10 @@ async fn process_tool_call(
         _ if runtime.stdio.has_tool(name).await => {
             // stdio 型 MCP 工具透传：{provider_id}__{tool_name} → 子进程
             runtime.stdio.call_tool(name, arguments).await
+        }
+        _ if runtime.service.has_remote_tool(name).await => {
+            // 远程 MCP 工具透传：{server_id}__{tool_name} → 端点 tools/call
+            runtime.service.call_remote_tool(name, arguments).await
         }
         _ => Err(AppError::Validation(format!("unknown tool: {name}"))),
     }

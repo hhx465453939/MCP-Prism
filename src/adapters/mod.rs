@@ -9,6 +9,7 @@ mod metaso;
 mod openalex;
 mod openfda;
 mod pubmed;
+mod remote_mcp;
 mod stdio;
 mod stdio_search;
 mod tavily;
@@ -39,10 +40,14 @@ pub use metaso::MetasoAdapter;
 pub use openalex::OpenAlexAdapter;
 pub use openfda::OpenFdaAdapter;
 pub use pubmed::PubMedAdapter;
+pub use remote_mcp::RemoteMcpAdapter;
 pub use stdio::StdioMcpRegistry;
 pub use stdio_search::StdioSearchAdapter;
 pub use tavily::TavilyAdapter;
 pub use zhipu::ZhipuAdapter;
+
+/// 透传工具命名空间分隔符：`{provider_id}__{original_tool}`（stdio 与 remote 同一口径）。
+const REMOTE_TOOL_NS_SEP: &str = "__";
 
 #[derive(Debug, Clone)]
 pub struct ProviderResponse {
@@ -53,7 +58,7 @@ pub struct ProviderResponse {
 
 #[async_trait]
 pub trait ProviderAdapter: Send + Sync {
-    fn id(&self) -> &'static str;
+    fn id(&self) -> &str;
     fn rpm(&self) -> f64;
     fn supports(&self, search_type: &SearchType) -> bool;
     async fn execute(&self, request: &UnifiedSearchRequest) -> AppResult<ProviderResponse>;
@@ -62,6 +67,10 @@ pub trait ProviderAdapter: Send + Sync {
 #[derive(Clone)]
 pub struct AdapterRegistry {
     adapters: Vec<Arc<dyn ProviderAdapter>>,
+    remote_adapters: Vec<Arc<RemoteMcpAdapter>>,
+    /// CHG-20261124: 远程 MCP 透传工具索引（`{id}__{tool}` 命名空间化，描述/schema 原样保留）。
+    /// `from_config` 阶段为空，由 `init_remote_tools()` 启动期异步填充。
+    remote_tools: Arc<tokio::sync::RwLock<Vec<serde_json::Value>>>,
     catalog: Vec<ProviderCatalogEntry>,
 }
 
@@ -71,6 +80,13 @@ impl AdapterRegistry {
     pub fn from_config(config: &AppConfig, stdio: &StdioMcpRegistry) -> AppResult<Self> {
         let client = ProxyAwareHttpClient::new(config.server.request_timeout_ms, &config.proxy)?;
         let mut adapters: Vec<Arc<dyn ProviderAdapter>> = Vec::new();
+        let mut remote_adapters: Vec<Arc<RemoteMcpAdapter>> = Vec::new();
+
+        for server in &config.providers.remote_mcp {
+            let adapter = Arc::new(RemoteMcpAdapter::new(server.clone(), client.clone()));
+            remote_adapters.push(adapter.clone());
+            adapters.push(adapter);
+        }
 
         push_if_available(
             &mut adapters,
@@ -148,6 +164,8 @@ impl AdapterRegistry {
 
         Ok(Self {
             adapters,
+            remote_adapters,
+            remote_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             catalog: config.provider_catalog(),
         })
     }
@@ -180,6 +198,125 @@ impl AdapterRegistry {
 
     pub fn catalog(&self) -> Vec<ProviderCatalogEntry> {
         self.catalog.clone()
+    }
+
+    /// All provider ids (including dynamically configured adapters) that
+    /// support the given search type.
+    pub fn provider_ids_supporting(&self, search_type: &SearchType) -> Vec<String> {
+        self.adapters
+            .iter()
+            .filter(|adapter| adapter.supports(search_type))
+            .map(|adapter| adapter.id().to_string())
+            .collect()
+    }
+
+    /// Pass through an arbitrary tool call to a configured remote MCP server.
+    /// Returns the raw MCP `result` payload. Fails with Validation if the
+    /// server id is unknown.
+    pub async fn remote_mcp_call(
+        &self,
+        server_id: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> AppResult<serde_json::Value> {
+        let adapter = self
+            .remote_adapters
+            .iter()
+            .find(|adapter| adapter.id() == server_id)
+            .ok_or_else(|| {
+                AppError::Validation(format!(
+                    "unknown remote MCP server '{server_id}'; configured: {}",
+                    self.remote_adapters
+                        .iter()
+                        .map(|adapter| adapter.id().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            })?;
+        adapter.call_raw(tool, arguments).await
+    }
+
+    /// CHG-20261124: 启动期索引远程 MCP 透传工具。
+    ///
+    /// 逐个远程端点 `tools/list` → 登记为 `{server_id}__{original_tool}`，
+    /// `description` 改写为 `[title] 原描述`（与 stdio 透传口径一致），`inputSchema` 原样保留。
+    /// 单个端点失败只 warn，不影响其余端点与启动。
+    pub async fn init_remote_tools(&self) {
+        // 并发拉取：远程端点可达性不一，串行会让启动时间叠加（每个端点一次 RTT）。
+        let results = futures::future::join_all(
+            self.remote_adapters
+                .iter()
+                .map(|adapter| async move { (adapter.clone(), adapter.list_tools().await) }),
+        )
+        .await;
+
+        let mut registered: Vec<serde_json::Value> = Vec::new();
+        for (adapter, outcome) in results {
+            let tools = match outcome {
+                Ok(tools) => tools,
+                Err(error) => {
+                    tracing::warn!(
+                        id = adapter.id(),
+                        "remote MCP tools/list failed (tools hidden for this server): {error}"
+                    );
+                    continue;
+                }
+            };
+            let title = adapter.title().to_string();
+            let mut count = 0usize;
+            for tool in tools {
+                let name = match tool.get("name").and_then(|value| value.as_str()) {
+                    Some(name) if !name.is_empty() => name.to_string(),
+                    _ => continue,
+                };
+                let mut definition = tool.clone();
+                definition["name"] = json!(format!(
+                    "{}{}{}",
+                    adapter.id(),
+                    REMOTE_TOOL_NS_SEP,
+                    name
+                ));
+                let description = definition
+                    .get("description")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                definition["description"] = json!(format!("[{title}] {description}"));
+                if definition.get("inputSchema").is_none() {
+                    definition["inputSchema"] = json!({"type": "object", "properties": {}});
+                }
+                registered.push(definition);
+                count += 1;
+            }
+            tracing::info!(id = adapter.id(), tools = count, "remote MCP tools indexed");
+        }
+        *self.remote_tools.write().await = registered;
+    }
+
+    /// 全部远程 MCP 透传工具定义，供 `/mcp` 的 `tools/list` 合并。
+    pub async fn remote_tool_definitions(&self) -> Vec<serde_json::Value> {
+        self.remote_tools.read().await.clone()
+    }
+
+    /// 该命名空间化工具名是否为已登记的远程 MCP 透传工具。
+    pub async fn has_remote_tool(&self, full_name: &str) -> bool {
+        self.remote_tools
+            .read()
+            .await
+            .iter()
+            .any(|tool| tool.get("name").and_then(|value| value.as_str()) == Some(full_name))
+    }
+
+    /// 远程 MCP 工具透传：`{server_id}__{tool}` → 对应端点 `tools/call`。
+    pub async fn call_remote_tool(
+        &self,
+        full_name: &str,
+        arguments: serde_json::Value,
+    ) -> AppResult<serde_json::Value> {
+        let (server_id, tool) = full_name.split_once(REMOTE_TOOL_NS_SEP).ok_or_else(|| {
+            AppError::Validation(format!("invalid remote MCP tool name: {full_name}"))
+        })?;
+        self.remote_mcp_call(server_id, tool, arguments).await
     }
 }
 
@@ -217,7 +354,7 @@ pub fn normalize_result(
 }
 
 pub async fn execute_with_timing<F, Fut>(
-    provider_id: &'static str,
+    provider_id: &str,
     func: F,
 ) -> AppResult<ProviderResponse>
 where

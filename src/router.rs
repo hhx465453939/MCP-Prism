@@ -97,11 +97,17 @@ fn heuristic_plan(
     let ordered = if !hinted.is_empty() {
         hinted
     } else {
-        default_provider_order(&search_type)
+        let mut ordered = default_provider_order(&search_type)
             .into_iter()
             .filter(|provider| available.iter().any(|id| id == provider))
             .map(ToOwned::to_owned)
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        for id in registry.provider_ids_supporting(&search_type) {
+            if !ordered.contains(&id) {
+                ordered.push(id);
+            }
+        }
+        ordered
     };
 
     let ordered = if ordered.is_empty() {

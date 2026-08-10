@@ -42,6 +42,36 @@ impl SearchService {
         self.registry.catalog()
     }
 
+    pub async fn remote_mcp_call(
+        &self,
+        server_id: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> AppResult<serde_json::Value> {
+        self.registry.remote_mcp_call(server_id, tool, arguments).await
+    }
+
+    /// CHG-20261124: 启动期索引远程 MCP 透传工具（供 `/mcp` tools/list 保真展示）。
+    pub async fn init_remote_tools(&self) {
+        self.registry.init_remote_tools().await;
+    }
+
+    pub async fn remote_tool_definitions(&self) -> Vec<serde_json::Value> {
+        self.registry.remote_tool_definitions().await
+    }
+
+    pub async fn has_remote_tool(&self, full_name: &str) -> bool {
+        self.registry.has_remote_tool(full_name).await
+    }
+
+    pub async fn call_remote_tool(
+        &self,
+        full_name: &str,
+        arguments: serde_json::Value,
+    ) -> AppResult<serde_json::Value> {
+        self.registry.call_remote_tool(full_name, arguments).await
+    }
+
     pub fn metrics(&self) -> AppMetrics {
         self.metrics.clone()
     }

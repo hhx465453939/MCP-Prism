@@ -140,6 +140,19 @@ pub fn tool_definitions(providers: &[ProviderCatalogEntry]) -> Value {
                 }
             }
         }),
+        json!({
+            "name": "remote_mcp_call",
+            "description": "Pass through an arbitrary tool call to a configured remote MCP server (e.g. zhipu web_search_prime/web_reader, local FinanceMCP). Use provider_catalog to list available remote server ids.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["server", "tool"],
+                "properties": {
+                    "server": {"type": "string", "description": "Remote MCP server id from the provider catalog"},
+                    "tool": {"type": "string", "description": "Tool name on the remote MCP server"},
+                    "arguments": {"type": "object", "description": "Tool arguments passed through verbatim"}
+                }
+            }
+        }),
     ];
 
     for provider in providers.iter().filter(|provider| provider.available) {

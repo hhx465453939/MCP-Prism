@@ -1,8 +1,17 @@
 target/
 .env
 .env.local
+# 含上游 MCP 凭据的备份/.env 变体，一律不入库
+.env.bak*
+.env.*.bak*
 coverage/
 *.log
+
+# 运行时缓存（含文献全文/EndNote 导出）
+cache/
+
+# 本地 provider 清单（含上游 MCP 凭据，不得入库）— CHG-20261124
+config/prism/
 
 # 管理面板前端
 frontend/node_modules/

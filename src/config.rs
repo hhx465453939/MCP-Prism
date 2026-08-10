@@ -1,4 +1,7 @@
-use std::{collections::HashMap, env, fmt, str::FromStr};
+use std::{
+    collections::{BTreeMap, HashMap},
+    env, fmt, str::FromStr,
+};
 
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -7,6 +10,60 @@ use crate::{
     error::{AppError, AppResult},
     models::{DispatchStrategy, ProviderCatalogEntry, SearchType},
 };
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RemoteMcpServerConfig {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub search_types: Vec<SearchType>,
+    #[serde(default)]
+    pub search_tool: Option<String>,
+    #[serde(default)]
+    pub query_arg: Option<String>,
+    #[serde(default)]
+    pub limit_arg: Option<String>,
+    #[serde(default = "default_remote_rpm")]
+    pub rpm: f64,
+}
+
+fn default_remote_rpm() -> f64 {
+    60.0
+}
+
+pub fn parse_remote_mcp_servers() -> Vec<RemoteMcpServerConfig> {
+    let raw = env_first(&["MCP_PRISM_REMOTE_MCP_SERVERS"]).unwrap_or_default();
+    let raw = if raw.trim().is_empty() {
+        env_first(&["MCP_PRISM_REMOTE_MCP_SERVERS_B64"])
+            .and_then(|encoded| {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded.trim())
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+            })
+            .unwrap_or_default()
+    } else {
+        raw
+    };
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    match serde_json::from_str::<Vec<RemoteMcpServerConfig>>(&raw) {
+        Ok(servers) => servers
+            .into_iter()
+            .filter(|server| !server.url.trim().is_empty())
+            .collect(),
+        Err(error) => {
+            eprintln!("[config] MCP_PRISM_REMOTE_MCP_SERVERS parse failed: {error}");
+            Vec::new()
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -44,10 +101,25 @@ impl AppConfig {
 
     pub fn provider_catalog(&self) -> Vec<ProviderCatalogEntry> {
         let mut catalog = self.providers.catalog();
+        // CHG-20261124: 只收录「真能参与统一搜索」的 stdio provider。
+        //
+        // 原因（实测缺陷）：catalog 驱动 `search_<id>` 工具生成（mcp.rs）。若把
+        // 所有 stdio provider 都并进来，会产生两类问题：
+        // 1) stdio id 与原生 provider id 同名的（如 pubmed/brave）→ catalog 出现两条同 id
+        //    → `search_pubmed` 等工具**重名**，严格 MCP 客户端会去重或报错；
+        // 2) 未注册搜索适配器（search_capable=false）的 stdio provider 也会生成
+        //    `search_<id>`，但调用必失败（无 adapter 支持）→ 对模型是假工具。
+        //
+        // stdio 的可视化仍走 `/api/v1/admin/stdio`、`/health.stdio` 与 `tools/list` 的
+        // `{id}__{tool}` 透传工具，不依赖 catalog。
         catalog.extend(
             self.stdio_providers
                 .iter()
-                .filter(|provider| provider.is_available())
+                .filter(|provider| {
+                    provider.is_available()
+                        && provider.search_capable
+                        && !provider.search_types.is_empty()
+                })
                 .map(StdioProviderConfig::catalog_entry),
         );
         catalog
@@ -344,11 +416,13 @@ pub struct ProviderConfigs {
     pub datagov: ProviderConfig,
     pub openfda: ProviderConfig,
     pub census: ProviderConfig,
+    pub remote_mcp: Vec<RemoteMcpServerConfig>,
 }
 
 impl ProviderConfigs {
     fn from_env() -> Self {
         Self {
+            remote_mcp: parse_remote_mcp_servers(),
             brave: ProviderConfig::new(
                 "brave",
                 "Brave Search",
@@ -501,7 +575,7 @@ impl ProviderConfigs {
     }
 
     pub fn catalog(&self) -> Vec<ProviderCatalogEntry> {
-        [
+        let mut entries: Vec<ProviderCatalogEntry> = [
             &self.brave,
             &self.tavily,
             &self.zhipu,
@@ -518,7 +592,25 @@ impl ProviderConfigs {
         ]
         .into_iter()
         .map(ProviderConfig::as_catalog_entry)
-        .collect()
+        .collect();
+        for server in &self.remote_mcp {
+            entries.push(ProviderCatalogEntry {
+                id: server.id.clone(),
+                title: server
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| format!("Remote MCP: {}", server.id)),
+                category: "remote".to_string(),
+                available: !server.url.trim().is_empty(),
+                base_url: Some(server.url.clone()),
+                capabilities: server.search_types.clone(),
+                requires_api_key: false,
+                notes: Some(
+                    "Generic remote MCP endpoint adapter (JSON-RPC passthrough).".to_string(),
+                ),
+            });
+        }
+        entries
     }
 }
 
