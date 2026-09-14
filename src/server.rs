@@ -24,8 +24,9 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
     adapters::StdioMcpRegistry,
-    auth::{RevocationRegistry, SecretCipher, WrappedApiKeyClaims, WrappedApiKeyService},
+    auth::{IssuedKeyRecord, RevocationRegistry, SecretCipher, WrappedApiKeyClaims, WrappedApiKeyService},
     config::AppConfig,
+    embedded,
     error::{AppError, AppResult},
     mcp::{
         JsonRpcRequest, JsonRpcResponse, capability_summary_resource_list,
@@ -71,6 +72,10 @@ impl SseSessionHub {
         let (sender, receiver) = mpsc::channel(16);
         self.sessions.write().await.insert(id.clone(), sender);
         (id, receiver)
+    }
+
+    async fn count(&self) -> usize {
+        self.sessions.read().await.len()
     }
 
     async fn send(&self, session_id: &str, response: JsonRpcResponse) -> AppResult<()> {

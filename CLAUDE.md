@@ -25,3 +25,12 @@ This project includes a pre-installed AI-assisted development skill suite coveri
 - Allowed / denied shell commands: `.claude/settings.local.json`
 - Ralph loop config: `.claude/ralph-config.json`
 - PRD template: `.claude/templates/prd.json.example`
+
+## 参考资源触发表（dev-host-init 注入 · 按需读取，不常驻）
+
+| 任务触发 | 必须读取的参考 |
+|---|---|
+| 环境搭建、依赖、硬件容量、Conda、代理或语言选择 | `agent-reference/environment.md` |
+| 图谱工具使用、CLI 不可用、Shell 或依赖构建故障 | `agent-reference/tooling.md` |
+| 视觉/图表/配色风格、演示或平面设计 | `agent-reference/visualization.md` |
+| 开发/领域偏好画像（问卷全量） | `agent-reference/preferences.md` |

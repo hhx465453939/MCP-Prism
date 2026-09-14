@@ -24,6 +24,7 @@ prometheus-client = "0.23"
 rand = "0.9"
 redis = { version = "0.32", features = ["tokio-comp"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "socks"] }
+rust-embed = { version = "8.5", features = ["include-exclude"] }
 secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
