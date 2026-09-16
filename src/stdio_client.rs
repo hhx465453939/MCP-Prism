@@ -40,10 +40,7 @@ impl StdioMcpClient {
             command.current_dir(cwd);
         }
         let mut child = command.spawn().map_err(|error| {
-            AppError::Internal(format!(
-                "spawn stdio MCP '{}' failed: {error}",
-                config.id
-            ))
+            AppError::Internal(format!("spawn stdio MCP '{}' failed: {error}", config.id))
         })?;
         let stdin = child.stdin.take().ok_or_else(|| {
             AppError::Internal(format!("stdio MCP '{}' stdin not available", config.id))

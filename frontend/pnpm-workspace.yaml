@@ -1,0 +1,4 @@
+# 允许执行构建脚本的依赖（pnpm v11/v12 allowBuilds 策略；esbuild 为 vite 的平台二进制）
+allowBuilds:
+  esbuild: true
+  vue-demi: true

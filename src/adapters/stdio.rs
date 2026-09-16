@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -15,6 +16,18 @@ use crate::error::{AppError, AppResult};
 use crate::stdio_client::StdioMcpClient;
 
 const TOOL_NS_SEP: &str = "__";
+
+/// 单个 stdio provider 的只读健康快照（供管理面板展示，不含 env/args 等敏感配置）。
+#[derive(Debug, Clone, Serialize)]
+pub struct StdioProviderStatus {
+    pub id: String,
+    pub title: String,
+    pub category: String,
+    pub command: String,
+    pub enabled: bool,
+    pub online: bool,
+    pub tool_count: usize,
+}
 
 /// stdio provider 会话注册表 + 透传工具索引。
 #[derive(Clone)]
@@ -92,8 +105,7 @@ impl StdioMcpRegistry {
                 .and_then(|value| value.as_str())
                 .unwrap_or("")
                 .to_string();
-            definition["description"] =
-                json!(format!("[{}] {}", config.title, description));
+            definition["description"] = json!(format!("[{}] {}", config.title, description));
             all.push(definition);
         }
         drop(all);
@@ -130,7 +142,9 @@ impl StdioMcpRegistry {
             .await
             .get(provider_id)
             .cloned()
-            .ok_or_else(|| AppError::Validation(format!("unknown stdio provider: {provider_id}")))?;
+            .ok_or_else(|| {
+                AppError::Validation(format!("unknown stdio provider: {provider_id}"))
+            })?;
 
         // 保活：子进程退出则自动重启（重新握手 + 重新索引工具）后重试一次
         if !client.is_alive().await {
@@ -143,7 +157,9 @@ impl StdioMcpRegistry {
                 .iter()
                 .find(|config| config.id == provider_id)
                 .cloned()
-                .ok_or_else(|| AppError::Internal(format!("stdio config missing: {provider_id}")))?;
+                .ok_or_else(|| {
+                    AppError::Internal(format!("stdio config missing: {provider_id}"))
+                })?;
             self.spawn_one(&config).await?;
             let client = self
                 .clients
@@ -156,6 +172,66 @@ impl StdioMcpRegistry {
         }
 
         client.call_tool(tool_name, arguments).await
+    }
+
+    /// 全部 stdio provider 的健康概览：configs 登记项 + clients 存活 + tools 前缀计数。
+    ///
+    /// 未登记（配置文件缺失/不可用）的 provider 不会出现；掉线子进程 online=false。
+    pub async fn list_status(&self) -> Vec<StdioProviderStatus> {
+        let configs = self.configs.read().await.clone();
+
+        let mut online: HashMap<String, bool> = HashMap::new();
+        {
+            let clients = self.clients.read().await;
+            for (id, client) in clients.iter() {
+                online.insert(id.clone(), client.is_alive().await);
+            }
+        }
+
+        let mut tool_counts: HashMap<String, usize> = HashMap::new();
+        {
+            let tools = self.tools.read().await;
+            for tool in tools.iter() {
+                if let Some(name) = tool.get("name").and_then(|value| value.as_str())
+                    && let Some((provider_id, _)) = name.split_once(TOOL_NS_SEP)
+                {
+                    *tool_counts.entry(provider_id.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        configs
+            .iter()
+            .map(|config| StdioProviderStatus {
+                id: config.id.clone(),
+                title: config.title.clone(),
+                category: config.category.clone(),
+                command: config.command.clone(),
+                enabled: config.enabled,
+                online: online.get(&config.id).copied().unwrap_or(false),
+                tool_count: tool_counts.get(&config.id).copied().unwrap_or(0),
+            })
+            .collect()
+    }
+
+    /// 指定 provider 的透传工具清单（`{id}__` 前缀过滤，保留 name/description/inputSchema）。
+    pub async fn list_tools_for(&self, id: &str) -> Vec<Value> {
+        let prefix = format!("{}{}", id, TOOL_NS_SEP);
+        let tools = self.tools.read().await;
+        tools
+            .iter()
+            .filter(|tool| {
+                tool.get("name")
+                    .and_then(|name| name.as_str())
+                    .map_or(false, |name| name.starts_with(&prefix))
+            })
+            .filter(|tool| {
+                ["name", "description", "inputSchema"]
+                    .iter()
+                    .all(|key| tool.get(*key).is_some())
+            })
+            .cloned()
+            .collect()
     }
 
     /// 关闭全部子进程（服务退出时调用）。
@@ -224,12 +300,16 @@ rl.on('line', (line) => {
         // 透传工具索引（命名空间化）
         let tools = registry.tool_definitions().await;
         assert_eq!(tools.len(), 2);
-        assert!(tools
-            .iter()
-            .any(|tool| tool["name"] == "mockprov__mock_echo"));
-        assert!(tools
-            .iter()
-            .any(|tool| tool["name"] == "mockprov__mock_add"));
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["name"] == "mockprov__mock_echo")
+        );
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["name"] == "mockprov__mock_add")
+        );
         assert!(registry.has_tool("mockprov__mock_add").await);
         assert!(!registry.has_tool("unknown_prov__x").await);
 
@@ -246,6 +326,41 @@ rl.on('line', (line) => {
             .await
             .expect_err("unknown provider should fail");
         assert!(err.to_string().contains("unknown stdio provider"));
+
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn list_status_and_tools_expose_readonly_view() {
+        let config = provider_config(
+            "statprov",
+            "node",
+            vec!["-e".to_string(), MOCK_SERVER.to_string()],
+        );
+        let registry = StdioMcpRegistry::empty();
+        registry.spawn_one(&config).await.expect("spawn mock");
+
+        let status = registry.list_status().await;
+        assert_eq!(status.len(), 1);
+        let snapshot = &status[0];
+        assert_eq!(snapshot.id, "statprov");
+        assert!(snapshot.online);
+        assert!(snapshot.enabled);
+        assert_eq!(snapshot.tool_count, 2);
+        assert_eq!(snapshot.command, "node");
+
+        let tools = registry.list_tools_for("statprov").await;
+        assert_eq!(tools.len(), 2);
+        assert!(tools.iter().all(|tool| {
+            tool["name"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("statprov__")
+                && tool.get("inputSchema").is_some()
+        }));
+
+        // 未知 provider：空清单
+        assert!(registry.list_tools_for("nope").await.is_empty());
 
         registry.shutdown().await;
     }
@@ -290,7 +405,12 @@ rl.on('line', (line) => {
             .call_tool("crashprov__mock_tool", json!({}))
             .await
             .expect("auto-restart call");
-        assert!(second["content"][0]["text"].as_str().unwrap().starts_with("ok-"));
+        assert!(
+            second["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("ok-")
+        );
 
         registry.shutdown().await;
     }

@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -15,8 +16,15 @@ use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
 use crate::error::{AppError, AppResult};
+use tracing;
 
 type HmacSha256 = Hmac<Sha256>;
+
+fn hash_signature(signature: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(signature.as_bytes());
+    hex::encode(hasher.finalize())
+}
 
 /// 一个已签发的 wrapped key 的内存账本记录（供管理面板展示存活 key 概览）。
 ///
@@ -32,9 +40,7 @@ pub struct IssuedKeyRecord {
 
 impl IssuedKeyRecord {
     fn new(claims: &WrappedApiKeyClaims, issued_at_epoch: u64) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(claims.signature.as_bytes());
-        let signature_hash = hex::encode(hasher.finalize());
+        let signature_hash = hash_signature(&claims.signature);
         Self {
             client_id: claims.client_id.clone(),
             issued_at_epoch,
@@ -56,15 +62,16 @@ impl IssuedKeyRecord {
 pub struct WrappedApiKeyService {
     secret: SecretString,
     /// 存活 key 内存账本（非持久化）：`issue` 时追加、`revoke`/`rotate` 按签名哈希对照撤回。
-    /// 用 std 锁（仅服务端短临界区），保持 `issue` 同步签名与既有调用方不变。
-    ledger: std::sync::RwLock<Vec<IssuedKeyRecord>>,
+    /// 用 std 锁（仅服务端短临界区），保持 `issue` 同步签名与既有调用方不变；
+    /// `Arc` 共享账本，使 Clone 出的服务实例看到同一份签发记录。
+    ledger: Arc<std::sync::RwLock<Vec<IssuedKeyRecord>>>,
 }
 
 impl WrappedApiKeyService {
     pub fn new(secret: SecretString) -> Self {
         Self {
             secret,
-            ledger: std::sync::RwLock::new(Vec::new()),
+            ledger: Arc::new(std::sync::RwLock::new(Vec::new())),
         }
     }
 
@@ -142,23 +149,28 @@ impl WrappedApiKeyService {
 
     /// 存活 key 概览（供 `GET /api/v1/admin/keys`）：
     /// 返回未过期且未被 `RevocationRegistry` 撤回的账本项；每项无明文签名。
-    pub async fn alive_keys(
-        &self,
-        revocations: &RevocationRegistry,
-    ) -> Vec<IssuedKeyRecord> {
+    pub async fn alive_keys(&self, revocations: &RevocationRegistry) -> Vec<IssuedKeyRecord> {
         let now = now_epoch();
         let revoked_sigs = revocations.signatures.read().await;
         let revoked_clients = revocations.client_ids.read().await;
-        let ledger = self
-            .ledger
-            .read()
-            .map_err(|_| AppError::Internal("wrapped key ledger poisoned".to_string()))
-            .unwrap_or_default();
+        // 账本锁中毒（并发写线程 panic）时回退为空概览：面板展示降级，不影响鉴权主链路
+        let ledger = match self.ledger.read() {
+            Ok(guard) => guard,
+            Err(_) => {
+                tracing::warn!("wrapped key ledger poisoned; serving empty keys overview");
+                return Vec::new();
+            }
+        };
+        // 撤销表存的是原始签名，账本存的是签名哈希：对照前先对撤销表逐条哈希
+        let revoked_sig_hashes: HashSet<String> = revoked_sigs
+            .iter()
+            .map(|signature| hash_signature(signature))
+            .collect();
         ledger
             .iter()
             .filter(|record| record.is_valid_now(now))
             .filter(|record| {
-                !revoked_sigs.contains(record.signature_hash())
+                !revoked_sig_hashes.contains(record.signature_hash())
                     && !revoked_clients.contains(&record.client_id)
             })
             .cloned()
@@ -275,6 +287,38 @@ mod tests {
         assert_eq!(claims.client_id, "client-a");
         assert!(!claims.signature.is_empty());
         assert!(claims.expiry > 0);
+    }
+
+    #[tokio::test]
+    async fn alive_keys_reflects_revoke_and_expiry() {
+        let service =
+            WrappedApiKeyService::new(SecretString::new("secret".to_string().into_boxed_str()));
+        let revocations = RevocationRegistry::new();
+
+        // 过期（ttl=0）key 不出现在概览
+        let _expired = service.issue("client-c", Duration::from_secs(0)).unwrap();
+        assert!(service.alive_keys(&revocations).await.is_empty());
+
+        let token_a = service.issue("client-a", Duration::from_secs(60)).unwrap();
+        let token_b = service.issue("client-b", Duration::from_secs(60)).unwrap();
+        assert_eq!(service.alive_keys(&revocations).await.len(), 2);
+
+        // 按签名撤销：账本即时剔除
+        let claims_a = service.validate(&token_a).unwrap();
+        revocations
+            .revoke_token_signature(&claims_a.signature)
+            .await;
+        let alive = service.alive_keys(&revocations).await;
+        assert_eq!(alive.len(), 1);
+        assert_eq!(alive[0].client_id, "client-b");
+        // 账本结构本身不含明文签名（仅 sha256 哈希）
+        assert!(alive[0].signature_hash().len() == 64);
+
+        // 按 client_id 撤销：整 client 剔除
+        revocations.revoke_client("client-b").await;
+        assert!(service.alive_keys(&revocations).await.is_empty());
+        assert!(service.validate(&token_b).is_ok()); // validate 本身不做撤销检查（既有语义）
+        let _ = token_b;
     }
 
     #[test]

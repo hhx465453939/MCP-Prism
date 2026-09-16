@@ -31,6 +31,14 @@ MCP Prism 1.0 MVP 暴露一组统一 HTTP API 和一个 MCP JSON-RPC 入口。�
 | `POST` | `/api/v1/admin/cache/prewarm` | 缓存预热 | 否 |
 | `POST` | `/api/v1/admin/cache/invalidate` | 缓存失效 | 否 |
 | `POST` | `/api/v1/admin/config/reload` | 重读 `.env` / `.env.local` 和环境变量 | 否 |
+| `GET` | `/api/v1/admin/overview` | 管理面板总览聚合（版本/路由/代理/缓存/provider 可用率/stdio 在线/SSE 会话） | 可选 |
+| `GET` | `/api/v1/admin/stdio` | stdio 型 MCP provider 健康概览（在线状态/工具数/command） | 可选 |
+| `GET` | `/api/v1/admin/stdio/{id}/tools` | 指定 stdio provider 的透传工具清单（名称/描述/入参 Schema） | 可选 |
+| `GET` | `/api/v1/admin/tools` | 内置 + stdio 透传的完整工具清单（标注 origin 来源） | 可选 |
+| `GET` | `/api/v1/admin/config` | 配置快照（`redacted_snapshot()`，原 `GET /` 的 JSON 迁移至此） | 可选 |
+| `GET` | `/api/v1/admin/metrics` | Prometheus 文本原样透传（同源代理，供面板解析） | 可选 |
+| `GET` | `/api/v1/admin/keys` | 当前存活 wrapped key 概览（client_id/签发/到期；签名不展示） | 可选 |
+| `GET` | `/api/v1/admin/cache` | 缓存层状态（内存/Redis 开关、Redis URL 仅回显布尔） | 可选 |
 | `POST` | `/mcp` | MCP JSON-RPC 入口，支持 `initialize`、`tools/list`、`tools/call` | 可选 |
 | `GET` | `/mcp/ws` | MCP WebSocket transport | 可选 |
 | `GET` | `/mcp/sse` | MCP SSE transport 会话入口 | 可选 |

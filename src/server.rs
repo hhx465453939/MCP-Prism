@@ -8,11 +8,12 @@ use axum::{
     },
     http::{HeaderMap, StatusCode},
     response::{
-        IntoResponse, Response,
+        Html, IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
     routing::{get, post},
 };
+use chrono::{SecondsFormat, Utc};
 use futures::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,7 +25,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
     adapters::StdioMcpRegistry,
-    auth::{IssuedKeyRecord, RevocationRegistry, SecretCipher, WrappedApiKeyClaims, WrappedApiKeyService},
+    auth::{RevocationRegistry, SecretCipher, WrappedApiKeyClaims, WrappedApiKeyService},
     config::AppConfig,
     embedded,
     error::{AppError, AppResult},
@@ -119,6 +120,28 @@ pub async fn serve(config: AppConfig) -> AppResult<()> {
         .await
         .map_err(|err| AppError::Internal(err.to_string()))?;
 
+    // 管理面板双地址绑定（ADR-05）：同一 build_router 语义同时服务两个端口，
+    // 面板端口与 MCP/API 端口共享进程内同一运行时（reload 等状态变更即时可见）。
+    if config.server.admin_port > 0 {
+        let admin_addr = format!("{}:{}", config.server.host, config.server.admin_port)
+            .parse::<SocketAddr>()
+            .map_err(|err| AppError::Config(err.to_string()))?;
+        let admin_listener = tokio::net::TcpListener::bind(admin_addr)
+            .await
+            .map_err(|err| AppError::Internal(err.to_string()))?;
+        let admin_app = app.clone();
+        tracing::info!(
+            host = %config.server.host,
+            port = config.server.admin_port,
+            "mcp-prism admin console listening"
+        );
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(admin_listener, admin_app).await {
+                tracing::error!("admin console server error: {error}");
+            }
+        });
+    }
+
     tracing::info!(host = %config.server.host, port = config.server.port, "mcp-prism server listening");
     axum::serve(listener, app)
         .await
@@ -175,7 +198,9 @@ pub async fn run_stdio(mut config: AppConfig) -> AppResult<()> {
 
 fn build_router(state: SharedState) -> Router {
     Router::new()
-        .route("/", get(root))
+        .route("/", get(spa_index))
+        .route("/assets/{*path}", get(spa_asset))
+        .route("/favicon.svg", get(spa_favicon))
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/api/v1/providers", get(providers))
@@ -196,6 +221,15 @@ fn build_router(state: SharedState) -> Router {
         .route("/api/v1/admin/cache/prewarm", post(cache_prewarm))
         .route("/api/v1/admin/cache/invalidate", post(cache_invalidate))
         .route("/api/v1/admin/config/reload", post(reload_config))
+        // 管理面板只读汇总端点（ADR-03）：全部 GET，不做状态变更
+        .route("/api/v1/admin/overview", get(admin_overview))
+        .route("/api/v1/admin/stdio", get(admin_stdio))
+        .route("/api/v1/admin/stdio/{id}/tools", get(admin_stdio_tools))
+        .route("/api/v1/admin/tools", get(admin_tools))
+        .route("/api/v1/admin/config", get(admin_config))
+        .route("/api/v1/admin/metrics", get(admin_metrics))
+        .route("/api/v1/admin/keys", get(admin_keys))
+        .route("/api/v1/admin/cache", get(admin_cache))
         .route("/mcp", post(mcp_endpoint))
         .route("/mcp/ws", get(mcp_websocket))
         .route("/mcp/sse", get(mcp_sse))
@@ -203,9 +237,43 @@ fn build_router(state: SharedState) -> Router {
         .with_state(state)
 }
 
-async fn root(State(state): State<SharedState>) -> impl IntoResponse {
-    let runtime = state.runtime.read().await;
-    Json(runtime.config.redacted_snapshot())
+/// 面板 SPA 首页（embed 的 index.html；前端未构建时为占位说明页）。
+async fn spa_index() -> Html<String> {
+    Html(embedded::spa_index())
+}
+
+/// 面板静态资源（Vite 产物 `/assets/*`）。
+async fn spa_asset(Path(path): Path<String>) -> Response {
+    // rust-embed key 是相对 dist 根的完整路径，路由捕获值需补 assets/ 前缀
+    match embedded::asset(&format!("assets/{path}")) {
+        Some(data) => (StatusCode::OK, [("content-type", mime_for(&path))], data).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn mime_for(path: &str) -> &'static str {
+    match path.rsplit('.').next() {
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("html") => "text/html; charset=utf-8",
+        Some("json") | Some("map") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+/// 面板 favicon（public/favicon.svg 经 Vite 拷入 dist 根目录）。
+async fn spa_favicon() -> Response {
+    match embedded::asset("favicon.svg") {
+        Some(data) => (StatusCode::OK, [("content-type", "image/svg+xml")], data).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn health(State(state): State<SharedState>) -> impl IntoResponse {
@@ -221,11 +289,7 @@ async fn health(State(state): State<SharedState>) -> impl IntoResponse {
 
 async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
     let runtime = state.runtime.read().await;
-    (
-        StatusCode::OK,
-        [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
-        runtime.service.metrics().render(),
-    )
+    metrics_body(&runtime)
 }
 
 async fn providers(State(state): State<SharedState>) -> impl IntoResponse {
@@ -348,6 +412,126 @@ async fn reload_config(State(state): State<SharedState>) -> AppResult<Json<Value
     let mut runtime = state.runtime.write().await;
     *runtime = AppRuntime::from_config(AppConfig::load()?)?;
     Ok(Json(json!({"status": "reloaded"})))
+}
+
+// ---------------------------------------------------------------------------
+// 管理面板只读汇总端点（GET /api/v1/admin/*，ADR-03 / SPEC §4.1）
+// ---------------------------------------------------------------------------
+
+async fn admin_overview(State(state): State<SharedState>) -> AppResult<Json<Value>> {
+    let runtime = state.runtime.read().await;
+    let catalog = runtime.service.provider_catalog();
+    let providers_total = catalog.len();
+    let providers_available = catalog.iter().filter(|provider| provider.available).count();
+    let stdio = runtime.stdio.list_status().await;
+    let stdio_total = stdio.len();
+    let stdio_online = stdio.iter().filter(|provider| provider.online).count();
+    let sse_sessions = state.sse_hub.count().await;
+
+    Ok(Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "host": runtime.config.server.host,
+        "port": runtime.config.server.port,
+        "admin_port": runtime.config.server.admin_port,
+        "routing_mode": runtime.config.routing_mode_label(),
+        "proxy_mode": runtime.config.proxy.mode.to_string(),
+        "redis_enabled": runtime.service.redis_enabled(),
+        "memory_cache_enabled": true,
+        "require_client_key": runtime.config.auth.require_client_key,
+        "providers_total": providers_total,
+        "providers_available": providers_available,
+        "stdio_total": stdio_total,
+        "stdio_online": stdio_online,
+        "sse_sessions": sse_sessions,
+    })))
+}
+
+async fn admin_stdio(State(state): State<SharedState>) -> impl IntoResponse {
+    let runtime = state.runtime.read().await;
+    Json(runtime.stdio.list_status().await)
+}
+
+async fn admin_stdio_tools(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let runtime = state.runtime.read().await;
+    Json(runtime.stdio.list_tools_for(&id).await)
+}
+
+async fn admin_tools(State(state): State<SharedState>) -> AppResult<Json<Value>> {
+    let runtime = state.runtime.read().await;
+    let catalog = runtime.service.provider_catalog();
+
+    // 与 MCP tools/list 数据源一致：builtin = mcp::tool_definitions，stdio = registry.tool_definitions
+    let mut tools = Vec::new();
+    if let Some(array) = tool_definitions(&catalog).as_array() {
+        for tool in array {
+            let mut entry = tool.clone();
+            entry["origin"] = json!("builtin");
+            tools.push(entry);
+        }
+    }
+    for tool in runtime.stdio.tool_definitions().await {
+        let mut entry = tool;
+        entry["origin"] = json!("stdio");
+        tools.push(entry);
+    }
+
+    Ok(Json(json!({"tools": tools})))
+}
+
+async fn admin_config(State(state): State<SharedState>) -> impl IntoResponse {
+    let runtime = state.runtime.read().await;
+    Json(runtime.config.redacted_snapshot())
+}
+
+async fn admin_metrics(State(state): State<SharedState>) -> impl IntoResponse {
+    let runtime = state.runtime.read().await;
+    metrics_body(&runtime)
+}
+
+/// `/metrics` 与 `/api/v1/admin/metrics` 共用同一渲染逻辑（原样透传，不重复实现）。
+fn metrics_body(runtime: &AppRuntime) -> (StatusCode, [(&'static str, &'static str); 1], String) {
+    (
+        StatusCode::OK,
+        [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+        runtime.service.metrics().render(),
+    )
+}
+
+async fn admin_keys(State(state): State<SharedState>) -> impl IntoResponse {
+    let runtime = state.runtime.read().await;
+    let keys = runtime
+        .wrapped_keys
+        .alive_keys(&state.revocations)
+        .await
+        .into_iter()
+        .map(|record| {
+            json!({
+                "client_id": record.client_id,
+                "issued_at": epoch_to_rfc3339(record.issued_at_epoch),
+                "expires_at": epoch_to_rfc3339(record.expires_at_epoch),
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(json!({ "keys": keys }))
+}
+
+async fn admin_cache(State(state): State<SharedState>) -> impl IntoResponse {
+    let runtime = state.runtime.read().await;
+    Json(json!({
+        "memory_cache_enabled": true,
+        "redis_enabled": runtime.service.redis_enabled(),
+        // 仅回显「是否配置了 Redis URL」布尔值，不回显 URL 原文（脱敏口径与 redacted_snapshot 一致）
+        "redis_url_shadowed": runtime.config.cache.redis_url.is_some(),
+    }))
+}
+
+fn epoch_to_rfc3339(epoch: u64) -> String {
+    chrono::DateTime::from_timestamp(epoch as i64, 0)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
 async fn mcp_endpoint(
@@ -738,6 +922,297 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn root_serves_spa_html() {
+        // / 迁移为 SPA（原 JSON 快照改挂 /api/v1/admin/config）
+        let app = test_router().await;
+        let response = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(content_type.starts_with("text/html"));
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8_lossy(&body).to_string();
+        assert!(html.contains("<!doctype") || html.contains("<html"));
+        assert!(!html.trim_start().starts_with('{'));
+    }
+
+    #[tokio::test]
+    async fn admin_config_returns_redacted_snapshot() {
+        // 原 GET / 的 JSON 快照语义迁移到 /api/v1/admin/config（SPEC §4.3）
+        let app = test_router().await;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["host"].is_string());
+        assert!(json["port"].is_number());
+        assert!(json["routing_mode"].is_string());
+        assert!(json["providers"].is_array());
+    }
+
+    #[tokio::test]
+    async fn admin_overview_returns_aggregate_shape() {
+        let app = test_router().await;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/overview")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["version"].is_string());
+        assert!(json["providers_total"].as_u64().unwrap() >= 1);
+        let providers_total = json["providers_total"].as_u64().unwrap();
+        let providers_available = json["providers_available"].as_u64().unwrap();
+        assert!(providers_available <= providers_total);
+        assert_eq!(json["stdio_total"], json!(0));
+        assert_eq!(json["stdio_online"], json!(0));
+        assert_eq!(json["sse_sessions"], json!(0));
+        assert_eq!(json["memory_cache_enabled"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn admin_stdio_and_tools_endpoints() {
+        let app = test_router().await;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/stdio")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let stdio: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(stdio.as_array().unwrap().is_empty());
+
+        // 未知 provider 的工具清单：空数组而非 404（面板可安全渲染）
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/stdio/nope/tools")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let tools: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(tools.as_array().unwrap().is_empty());
+
+        // 工具全览：builtin 来源标注 + 与 MCP tools/list 数量一致（DoD #4）
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/tools")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let admin_tools = json["tools"].as_array().unwrap().clone();
+        assert!(!admin_tools.is_empty());
+        assert!(
+            admin_tools
+                .iter()
+                .all(|tool| tool["origin"] == "builtin" || tool["origin"] == "stdio")
+        );
+
+        let mcp_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = mcp_response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let mcp_tools = json["result"]["tools"].as_array().unwrap();
+        assert_eq!(admin_tools.len(), mcp_tools.len());
+        assert_eq!(
+            admin_tools
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            mcp_tools
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_keys_lifecycle() {
+        let app = test_router().await;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/wrapped-keys")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"client_id":"panel-client","ttl_seconds":600}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let issued: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let token = issued["token"].as_str().unwrap().to_string();
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/keys")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let keys = json["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0]["client_id"], "panel-client");
+        assert!(keys[0]["issued_at"].as_str().unwrap().contains('T'));
+        // 响应体不含 token 明文
+        assert!(!serde_json::to_string(&json).unwrap().contains(&token));
+
+        // 撤销后概览剔除
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/wrapped-keys/revoke")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({"token": token}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/keys")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["keys"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn admin_cache_and_metrics_endpoints() {
+        let app = test_router().await;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/cache")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["memory_cache_enabled"], json!(true));
+        assert_eq!(json["redis_enabled"], json!(false));
+        assert_eq!(json["redis_url_shadowed"], json!(false));
+
+        // admin/metrics 与 /metrics 同一渲染口径
+        let admin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin.status(), StatusCode::OK);
+        let admin_body = admin.into_body().collect().await.unwrap().to_bytes();
+        let plain = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let plain_body = plain.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(admin_body, plain_body);
+        assert!(String::from_utf8_lossy(&admin_body).contains("mcp_prism_search_requests_total"));
+    }
+
+    #[tokio::test]
+    async fn spa_asset_missing_returns_404() {
+        let app = test_router().await;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/nonexistent-xyz.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

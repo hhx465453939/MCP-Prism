@@ -121,7 +121,10 @@ docker compose up --build
 
 默认监听：
 
-- `http://127.0.0.1:8787`
+- `http://127.0.0.1:8787`（MCP / API）
+- `http://127.0.0.1:10950`（管理面板，浏览器直接打开）
+
+管理面板自带 8 个视图（总览 / Provider / stdio 工具 / 工具全览 / Key 管理 / 缓存 / 配置 / 指标），构建细节与回滚见 [部署指南「管理面板」小节](docs/DEPLOYMENT.md#11-管理面板admin-console)。
 
 先确认服务活着：
 

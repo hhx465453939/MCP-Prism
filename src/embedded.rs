@@ -5,18 +5,13 @@
 //! - 构建产物以 `static` 虹吸路径由 build.rs 拷入 `src/embedded/dist/` 参照。
 
 use rust_embed::RustEmbed;
+use std::borrow::Cow;
 
+// 直接内嵌 dist 全部产物：Vite 会把 js/css 产出在 assets/ 子目录且带 hash 文件名，
+// 用 include 白名单会漏掉子目录（如 "*.js" 不匹配 "assets/*.js"），故整目录嵌入。
+// dist 由 build.rs 保障存在（未构建前端时为占位 index.html）。
 #[derive(RustEmbed)]
 #[folder = "frontend/dist"]
-#[include = "index.html"]
-#[include = "*.js"]
-#[include = "*.css"]
-#[include = "*.png"]
-#[include = "*.svg"]
-#[include = "*.jpg"]
-#[include = "*.ico"]
-#[include = "*.woff"]
-#[include = "*.woff2"]
 struct Assets;
 
 /// 面板 SPA 首页 HTML（未构建时为占位说明）。
@@ -44,8 +39,11 @@ pub fn spa_index() -> String {
 }
 
 /// `assets/<file>` 静态资源（js/css/字体/图标），供 `router` 挂载。
-pub fn asset(file: &str) -> Option<&'static [u8]> {
-    Assets::get(file).map(|content| content.data.as_ref())
+///
+/// 返回 `Cow<'static, [u8]>`：release 为编译期内嵌数据，debug（feature
+/// `debug-embed` 关闭时）从磁盘即时读取为 Owned。
+pub fn asset(file: &str) -> Option<Cow<'static, [u8]>> {
+    Assets::get(file).map(|content| content.data)
 }
 
 /// 是否存在已构建的 `index.html`（供构建产物打包测试判断）。

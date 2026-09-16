@@ -65,6 +65,7 @@ impl AppConfig {
         ConfigSnapshot {
             host: self.server.host.clone(),
             port: self.server.port,
+            admin_port: self.server.admin_port,
             require_client_key: self.auth.require_client_key,
             routing_mode: self.routing_mode_label(),
             proxy_mode: self.proxy.mode.to_string(),
@@ -79,6 +80,7 @@ impl AppConfig {
 pub struct ConfigSnapshot {
     pub host: String,
     pub port: u16,
+    pub admin_port: u16,
     pub require_client_key: bool,
     pub routing_mode: String,
     pub proxy_mode: String,
@@ -91,6 +93,8 @@ pub struct ConfigSnapshot {
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
+    /// 管理面板端口（同进程双地址绑定；0 = 关闭面板监听）
+    pub admin_port: u16,
     pub request_timeout_ms: u64,
     pub sse_keepalive_seconds: u64,
 }
@@ -100,6 +104,7 @@ impl ServerConfig {
         Self {
             host: env_first(&["MCP_PRISM_HOST"]).unwrap_or_else(|| "127.0.0.1".to_string()),
             port: env_parse(&["MCP_PRISM_PORT"]).unwrap_or(8787),
+            admin_port: env_parse(&["MCP_PRISM_ADMIN_PORT"]).unwrap_or(10_950),
             request_timeout_ms: env_parse(&["MCP_PRISM_REQUEST_TIMEOUT_MS"]).unwrap_or(12_000),
             sse_keepalive_seconds: env_parse(&["MCP_PRISM_SSE_KEEPALIVE_SECONDS"]).unwrap_or(15),
         }
