@@ -259,6 +259,7 @@ mod tests {
             cwd: None,
             enabled: true,
             search_capable: true,
+            search_tool: Some("search".to_string()),
             search_types: vec!["web".to_string()],
             rpm: 1.0,
         }

@@ -255,11 +255,14 @@ fn default_provider_order(search_type: &SearchType) -> Vec<&'static str> {
     match search_type {
         SearchType::News => vec!["brave", "tavily", "zhipu", "metaso"],
         SearchType::Academic => vec!["pubmed", "openalex", "tavily"],
-        SearchType::Finance => vec!["finance_mcp", "tavily", "zhipu"],
+        // CHG-20260925 BUG-4: Finance 剔除已知 502 legacy finance_mcp（协议不匹配，
+        // compose 注释实证），文本类金融情报 ufn 升第一梯队；Company ufn 主战场
+        //（主人指定「同级甚至更高级」）。
+        SearchType::Finance => vec!["ufn", "tavily", "zhipu"],
         SearchType::Maps => vec!["amap", "brave"],
         SearchType::Government => vec!["datagov", "openfda", "census", "tavily"],
         SearchType::Company | SearchType::Patent => {
-            vec!["github_rest", "github_graphql", "tavily", "zhipu", "brave"]
+            vec!["ufn", "tavily", "bing-cn", "brave"]
         }
         SearchType::Auto | SearchType::Web => {
             vec![

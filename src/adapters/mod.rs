@@ -10,6 +10,7 @@ mod openalex;
 mod openfda;
 mod pubmed;
 mod stdio;
+mod stdio_search;
 mod tavily;
 mod zhipu;
 
@@ -21,7 +22,7 @@ use secrecy::ExposeSecret;
 use serde_json::json;
 
 use crate::{
-    config::{AppConfig, ProviderConfig},
+    config::{AppConfig, ProviderConfig, StdioProviderConfig},
     error::{AppError, AppResult},
     http_client::ProxyAwareHttpClient,
     models::{ProviderCatalogEntry, SearchType, UnifiedResult, UnifiedSearchRequest},
@@ -39,6 +40,7 @@ pub use openalex::OpenAlexAdapter;
 pub use openfda::OpenFdaAdapter;
 pub use pubmed::PubMedAdapter;
 pub use stdio::StdioMcpRegistry;
+pub use stdio_search::StdioSearchAdapter;
 pub use tavily::TavilyAdapter;
 pub use zhipu::ZhipuAdapter;
 
@@ -64,7 +66,9 @@ pub struct AdapterRegistry {
 }
 
 impl AdapterRegistry {
-    pub fn from_config(config: &AppConfig) -> AppResult<Self> {
+    /// CHG-20260925 BUG-4: 接收 StdioMcpRegistry（Arc 共享，init 后 client 可见），
+    /// 为 search_capable 且声明了 search_types 的 stdio provider 注册搜索适配器。
+    pub fn from_config(config: &AppConfig, stdio: &StdioMcpRegistry) -> AppResult<Self> {
         let client = ProxyAwareHttpClient::new(config.server.request_timeout_ms, &config.proxy)?;
         let mut adapters: Vec<Arc<dyn ProviderAdapter>> = Vec::new();
 
@@ -133,6 +137,14 @@ impl AdapterRegistry {
             &config.providers.census,
             CensusAdapter::new(config.providers.census.clone(), client),
         );
+
+        // 搜索型 stdio MCP provider 接入 unified_search 执行层（双层根因之执行层）。
+        // 配置 search_capable=true + search_types 非空才注册（声明式，不做空=兜底）。
+        for stdio_config in StdioProviderConfig::load_all() {
+            if stdio_config.search_capable && !stdio_config.search_types.is_empty() {
+                adapters.push(Arc::new(StdioSearchAdapter::new(&stdio_config, stdio.clone())));
+            }
+        }
 
         Ok(Self {
             adapters,

@@ -3,7 +3,7 @@ use std::{collections::HashSet, sync::Arc, time::Instant};
 use uuid::Uuid;
 
 use crate::{
-    adapters::{AdapterRegistry, ProviderResponse},
+    adapters::{AdapterRegistry, ProviderResponse, StdioMcpRegistry},
     cache::SearchCache,
     config::{AppConfig, RateLimitConfig},
     error::{AppError, AppResult},
@@ -27,9 +27,9 @@ pub struct SearchService {
 }
 
 impl SearchService {
-    pub fn new(config: &AppConfig) -> AppResult<Self> {
+    pub fn new(config: &AppConfig, stdio: &StdioMcpRegistry) -> AppResult<Self> {
         Ok(Self {
-            registry: AdapterRegistry::from_config(config)?,
+            registry: AdapterRegistry::from_config(config, stdio)?,
             router: Arc::new(DualLineRouter::new(config)?),
             cache: SearchCache::new(config.cache.clone()),
             rate_limits: Arc::new(RateLimitManager::new()),

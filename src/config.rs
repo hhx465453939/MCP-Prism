@@ -654,6 +654,10 @@ pub struct StdioProviderConfig {
     /// 搜索型时声明支持的 SearchType（web/news/academic/finance/...）
     #[serde(default)]
     pub search_types: Vec<String>,
+    /// 搜索型执行时调用的 MCP 工具名（不含 `<id>__` 前缀；缺省 web-search）
+    /// CHG-20260925 BUG-4: 各 provider 搜索工具命名不一，声明式映射。
+    #[serde(default)]
+    pub search_tool: Option<String>,
     #[serde(default = "default_rpm")]
     pub rpm: f64,
 }

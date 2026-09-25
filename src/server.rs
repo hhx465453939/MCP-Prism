@@ -50,11 +50,14 @@ pub struct AppRuntime {
 
 impl AppRuntime {
     pub fn from_config(config: AppConfig) -> AppResult<Self> {
+        // CHG-20260925 BUG-4: 先建 stdio registry 再传给 SearchService——
+        // Arc 共享，`stdio.init()` 拉起的 client 对 stdio 搜索适配器可见。
+        let stdio = StdioMcpRegistry::empty();
         Ok(Self {
-            service: SearchService::new(&config)?,
+            service: SearchService::new(&config, &stdio)?,
             wrapped_keys: WrappedApiKeyService::new(config.auth.hmac_secret.clone()),
             secret_cipher: SecretCipher::new(&config.auth.encryption_key),
-            stdio: StdioMcpRegistry::empty(),
+            stdio,
             config,
         })
     }
