@@ -100,6 +100,8 @@ fn parse_stdio_results(provider_id: &str, raw: &Value, limit: usize) -> Vec<Unif
             .get("results")
             .or_else(|| object.get("data"))
             .or_else(|| object.get("items"))
+            // ufn web-search 的 format=json 返回 Bing 风格 webPages（2026-09-25 实测）
+            .or_else(|| object.get("webPages"))
             .and_then(|value| value.as_array())
             .cloned()
             .unwrap_or_default(),
@@ -182,6 +184,18 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].title, "wrapped");
         assert_eq!(results[0].url.as_deref(), Some("https://a.b"));
+    }
+
+    #[test]
+    fn parses_bing_style_webpages_wrapper() {
+        // ufn web-search 实测返回 {"webPages":[{name,url,snippet,...}]}
+        let raw = json!({
+            "content": [{"type": "text", "text": r#"{"webPages":[{"name":"宁德时代","url":"https://www.catl.com/about/","snippet":"企业简介"}]}"#}]
+        });
+        let results = parse_stdio_results("ufn", &raw, 10);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "宁德时代");
+        assert_eq!(results[0].url.as_deref(), Some("https://www.catl.com/about/"));
     }
 
     #[test]
