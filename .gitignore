@@ -13,6 +13,14 @@ cache/
 # 本地 provider 清单（含上游 MCP 凭据，不得入库）— CHG-20261124
 config/prism/
 
+# 内部开发契约与调试记录（含内部路径、服务器拓扑、运维细节）— 2026-11-25
+# 注：CHG 三件套仍保留在磁盘供本地开发门控使用，只是不入公开仓库
+tasks/
+.debug/
+
 # 管理面板前端
 frontend/node_modules/
 frontend/dist/
+
+# 内部专用：含真实实例名/内部域名/内部路径，不进开源仓库（2026-11-25）
+docs/internal-ops-doc.md

@@ -11,6 +11,154 @@
 
 ---
 
+## 部署（5 分钟，逐行可执行）
+
+> 下文用 `$PRISM_HOME` 代表安装目录，请按实际路径替换。当前用户需有 sudo 权限（仅首次建用户/目录时需要）。
+
+### 1. 依赖
+
+| 依赖 | 版本要求 | 用途 |
+|---|---|---|
+| Rust | stable 1.80+ | 编译服务本体 |
+| Git | 任意 | 获取源码 |
+| Node.js | 18+ | **可选**，仅用于构建管理面板；不构建则用占位页 |
+
+```bash
+# 安装 Rust（如已有可跳过）
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+rustc --version && cargo --version
+```
+
+### 2. 获取源码并构建
+
+```bash
+export PRISM_HOME=/opt/mcp-prism
+sudo mkdir -p "$PRISM_HOME" && sudo chown "$USER":"$USER" "$PRISM_HOME"
+git clone <your-repo-url> "$PRISM_HOME"
+cd "$PRISM_HOME"
+cargo build --release -j2      # 低配机器保留 -j2，避免编译期内存打满
+```
+
+> 如需管理面板，先构建前端：`cd frontend && npm ci && npm run build && cd ..`（不构建也能跑 MCP）。
+
+### 3. 配置
+
+```bash
+cd "$PRISM_HOME"
+cp .env.example .env
+
+# 至少填写这两项（用随机值，切勿用示例值）
+H1=$(openssl rand -hex 32); H2=$(openssl rand -hex 32)
+sed -i "s|^MCP_PRISM_HMAC_SECRET=.*|MCP_PRISM_HMAC_SECRET=$H1|" .env
+sed -i "s|^MCP_PRISM_ENCRYPTION_KEY=.*|MCP_PRISM_ENCRYPTION_KEY=$H2|" .env
+
+# 按需填写上游 provider 的 key（不填的 provider 会自动 unavailable，不影响启动）
+# 编辑 .env 填入 BRAVE_API_KEY / TAVILY_API_KEY / OPENALEX_API_KEY 等
+```
+
+**全部配置项含义、provider 写法（stdio / 远程）、代理与超时、排障对照表 → [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)**
+
+### 4. 先手工验证能跑
+
+```bash
+cd "$PRISM_HOME"
+./target/release/mcp-prism serve
+```
+
+另开一个终端：
+
+```bash
+curl -s http://127.0.0.1:8787/health
+```
+
+看到 `"status":"ok"` 即成功。`Ctrl-C` 停掉，接下来交给 systemd。
+
+### 5. 注册为 systemd 服务（开机自启）
+
+```bash
+sudo tee /etc/systemd/system/mcp-prism.service > /dev/null <<'EOF'
+[Unit]
+Description=MCP Prism unified MCP gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/mcp-prism
+ExecStart=/opt/mcp-prism/target/release/mcp-prism serve
+# stdio provider 依赖的解释器必须在 PATH 中，否则会 spawn ENOENT
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
+Environment=HOME=/root
+TimeoutStartSec=180
+Restart=always
+RestartSec=10
+# 停服务时连带回收 stdio 子进程
+KillMode=control-group
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now mcp-prism
+```
+
+若不希望用 root 运行（更安全），改用**用户级服务**：
+
+```bash
+mkdir -p ~/.config/systemd/user
+# 把上面的 [Unit]/[Service]/[Install] 写进 ~/.config/systemd/user/mcp-prism.service
+# 注意改 WorkingDirectory / ExecStart / HOME 为你自己的路径
+systemctl --user daemon-reload
+systemctl --user enable --now mcp-prism
+loginctl enable-linger "$USER"     # 关键：让用户服务在开机时启动（无需登录）
+```
+
+### 6. 确认服务与自启
+
+```bash
+systemctl status mcp-prism --no-pager        # 用户级服务改用 systemctl --user
+systemctl is-enabled mcp-prism               # 期望 enabled
+curl -s http://127.0.0.1:8787/health         # 期望 status: ok
+journalctl -u mcp-prism -f                   # 跟踪日志
+```
+
+> ⚠️ 启动耗时取决于 provider 数量：stdio 子进程串行握手 + 远程端点并发 `tools/list`，几十个 provider 时通常需要 **数十秒**，期间端口尚未监听，属正常现象。
+
+### 7. 接入客户端
+
+本服务提供**两种工具面**，按你的客户端选择：
+
+| 端点 | 工具名形态 | 适用场景 |
+|---|---|---|
+| `http://127.0.0.1:8787/mcp/{provider_id}` | **原名**，如 `pubmed_search` | 客户端按「服务名 + 工具名」寻址，或想控制上下文体积（单 provider 工具少） |
+| `http://127.0.0.1:8787/mcp` | `{provider}__{tool}`，全量聚合 | 客户端支持懒加载/工具搜索，一次接入拿到全部工具 |
+
+客户端配置示例（JSON，各客户端字段名可能不同）：
+
+```json
+{
+  "mcpServers": {
+    "prism-pubmed": { "url": "http://127.0.0.1:8787/mcp/pubmed" },
+    "prism-all":    { "url": "http://127.0.0.1:8787/mcp" }
+  }
+}
+```
+
+> 若开启了 `MCP_PRISM_REQUIRE_CLIENT_KEY=true`，需先用 `/api/v1/admin/wrapped-keys` 签发 key 并在请求头携带（详见 `docs/DEPLOYMENT.md`）。
+
+### 8. 升级
+
+```bash
+cd "$PRISM_HOME" && git pull && cargo build --release -j2
+sudo systemctl restart mcp-prism   # 用户级：systemctl --user restart mcp-prism
+```
+
+---
+
 ## 这是什么
 
 **MCP Prism（MCP 灵犀）** 面向 MCP 兼容的 Agent 运行时（如 Cursor、Claude Desktop、OpenClaw 等），在 **一台外网 VPS** 上提供：
