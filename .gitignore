@@ -21,6 +21,3 @@ tasks/
 # 管理面板前端
 frontend/node_modules/
 frontend/dist/
-
-# 内部专用：含真实实例名/内部域名/内部路径，不进开源仓库（2026-11-25）
-docs/internal-ops-doc.md
