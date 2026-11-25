@@ -1,80 +1,137 @@
-# MCP 灵犀 · MCP Prism
+# MCP Prism
 
 <p align="center">
-  <img src="materials/mcp-prism-logo.png" alt="MCP Prism logo — 一束光经棱镜折射为多源信息谱" width="420">
+  <img src="materials/mcp-prism-logo.png" alt="MCP Prism logo — a beam of light refracted into a spectrum of information sources" width="420">
 </p>
 
 <p align="center">
-  <strong>Rust 构建的 MCP 信息池</strong> — 统一、安全、低上下文占用的智能化外部信息底座<br/>
-  <em>与 LLM 协同，构成 Agent 高效执行任务的底层「信息引擎」</em>
+  <strong>A Rust MCP gateway that turns dozens of tool servers into one clean endpoint</strong><br/>
+  <em>Tool-faithful passthrough · centralized credentials · context-efficient tool exposure</em>
+</p>
+
+<p align="center">
+  <a href="README.zh-CN.md">中文文档</a> · <b>English</b>
 </p>
 
 ---
 
-## 部署（5 分钟，逐行可执行）
+## Where it fits: infrastructure for agent farms
 
-> 下文用 `$PRISM_HOME` 代表安装目录，请按实际路径替换。当前用户需有 sudo 权限（仅首次建用户/目录时需要）。
+MCP Prism is the **tool & data plane** of a multi-agent system. It answers one question:
+*which external capabilities do my agents share, and how do they reach them safely?*
 
-### 1. 依赖
+Running many agents at once (**an agent farm**) breaks down when every agent re-implements
+provider plumbing: separate API keys, duplicated tool lists, per-agent rate limits, no shared
+observability. The fix is architectural — split the control plane in two:
 
-| 依赖 | 版本要求 | 用途 |
+| Layer | Project | Responsibility |
 |---|---|---|
-| Rust | stable 1.80+ | 编译服务本体 |
-| Git | 任意 | 获取源码 |
-| Node.js | 18+ | **可选**，仅用于构建管理面板；不构建则用占位页 |
+| **Model / LLM integration** | [**Magpie**](https://github.com/yetone/magpie) | Model routing, provider keys, quotas, fallback — one gateway for LLM traffic |
+| **Tool / data plane** | **MCP Prism** (this repo) | MCP server aggregation, tool surface, upstream data credentials, caching, rate limits |
+
+Magpie manages *which model thinks*; MCP Prism manages *which tools it can act with*.
+Agents then hold **no provider credentials and no duplicated tool configuration** —
+adding the tenth agent costs almost nothing.
+
+### Recommended setup (best practice)
+
+1. **Deploy Magpie** for LLM traffic. Configure models, keys and fallbacks once.
+2. **Deploy MCP Prism** for tool/data traffic. Configure upstream sources and credentials once.
+3. **Point every agent** (Cursor, Claude Code, your own runtime) at both gateways.
+4. **Scale out**: new agents inherit the full model and tool capability immediately —
+   no per-agent credential or tool wiring.
+
+> Both gateways bind to loopback by default. Expose them deliberately (reverse proxy +
+> authentication), and keep upstream credentials on the server side only.
+
+---
+
+## Why: the problems it solves
+
+If you run AI agents (Cursor, Claude Code, Claude Desktop, or your own runtime), you have probably hit these walls:
+
+| Pain | What it looks like | Cost |
+|---|---|---|
+| **Tool explosion** | 10 MCP servers ⇒ 100+ tool definitions in the prompt | Token burn, diluted model attention, higher latency |
+| **Scattered credentials** | One API key per server, duplicated across client configs | One leaked or committed config compromises everything; rotation means editing N places |
+| **Configuration drift** | Multiple machines and agents each configured separately | Adding one data source means N edits; version skew causes weird behavior |
+| **Transport mismatch** | stdio / SSE / streamable-http, each with its own quirks | Switching clients means fighting compatibility bugs |
+| **Runaway quotas** | Many paid sources, quotas tracked nowhere | One source gets throttled (429) while others sit idle |
+| **No observability** | Failures only visible in client logs | You cannot tell which source is slow, timing out, or rate-limited |
+
+**The idea:** collapse all the "each client solves it itself" problems into **one server-side concern**.
+
+| Pain | What MCP Prism does |
+|---|---|
+| Tool explosion | Two tool surfaces: **per-provider** (`/mcp/{id}` exposes only that source's tools) and **aggregate** (`/mcp`, for clients that support lazy loading / tool search) |
+| Scattered credentials | Upstream keys live only in the server's `.env`; clients get a single wrapped key |
+| Configuration drift | One stdio provider list + one remote server list; change once, apply everywhere |
+| Transport mismatch | One protocol outward (streamable HTTP); internally it adapts stdio subprocesses and remote endpoints |
+| Runaway quotas | Per-provider RPM, per-client RPM, and response caching |
+| No observability | `/health`, `/metrics`, `/api/v1/admin/*`, plus a built-in admin console |
+
+> **Design invariant — tool fidelity.** When proxying upstream tools, the original `description` and `inputSchema` are preserved verbatim (only a source prefix may be added). Aggregation must never make downstream agents misuse a tool.
+
+## Deploy (5 minutes, copy-paste ready)
+
+> `$PRISM_HOME` stands for your install directory; replace it with your actual path.
+
+### 1. Prerequisites
+
+| Requirement | Version | Purpose |
+|---|---|---|
+| Rust | stable 1.80+ | Build the service |
+| Git | any | Fetch the source |
+| Node.js | 18+ | **Optional**, only to build the admin console |
 
 ```bash
-# 安装 Rust（如已有可跳过）
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
 rustc --version && cargo --version
 ```
 
-### 2. 获取源码并构建
+### 2. Fetch and build
 
 ```bash
 export PRISM_HOME=/opt/mcp-prism
 sudo mkdir -p "$PRISM_HOME" && sudo chown "$USER":"$USER" "$PRISM_HOME"
 git clone <your-repo-url> "$PRISM_HOME"
 cd "$PRISM_HOME"
-cargo build --release -j2      # 低配机器保留 -j2，避免编译期内存打满
+cargo build --release -j2      # keep -j2 on low-memory machines
 ```
 
-> 如需管理面板，先构建前端：`cd frontend && npm ci && npm run build && cd ..`（不构建也能跑 MCP）。
-
-### 3. 配置
+### 3. Configure
 
 ```bash
 cd "$PRISM_HOME"
 cp .env.example .env
 
-# 至少填写这两项（用随机值，切勿用示例值）
+# Generate the two required secrets (never ship the example values)
 H1=$(openssl rand -hex 32); H2=$(openssl rand -hex 32)
 sed -i "s|^MCP_PRISM_HMAC_SECRET=.*|MCP_PRISM_HMAC_SECRET=$H1|" .env
 sed -i "s|^MCP_PRISM_ENCRYPTION_KEY=.*|MCP_PRISM_ENCRYPTION_KEY=$H2|" .env
 
-# 按需填写上游 provider 的 key（不填的 provider 会自动 unavailable，不影响启动）
-# 编辑 .env 填入 BRAVE_API_KEY / TAVILY_API_KEY / OPENALEX_API_KEY 等
+# Fill in only the upstream keys you actually own; unset providers simply become unavailable
 ```
 
-**全部配置项含义、provider 写法（stdio / 远程）、代理与超时、排障对照表 → [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)**
+Every option — server settings, both provider formats (stdio JSON / remote base64), proxy and timeout handling, caching — is documented in **[`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)**.
 
-### 4. 先手工验证能跑
+### 4. Verify by hand first
 
 ```bash
 cd "$PRISM_HOME"
 ./target/release/mcp-prism serve
 ```
 
-另开一个终端：
+In another shell:
 
 ```bash
-curl -s http://127.0.0.1:8787/health
+curl -s http://127.0.0.1:8787/health    # expect {"status":"ok",...}
 ```
 
-看到 `"status":"ok"` 即成功。`Ctrl-C` 停掉，接下来交给 systemd。
+Stop it with `Ctrl-C`; next step runs it as a service.
 
-### 5. 注册为 systemd 服务（开机自启）
+### 5. Run as a systemd service (start on boot)
 
 ```bash
 sudo tee /etc/systemd/system/mcp-prism.service > /dev/null <<'EOF'
@@ -87,13 +144,13 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/mcp-prism
 ExecStart=/opt/mcp-prism/target/release/mcp-prism serve
-# stdio provider 依赖的解释器必须在 PATH 中，否则会 spawn ENOENT
+# Interpreters used by stdio providers must be on PATH, or spawn fails with ENOENT
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 Environment=HOME=/root
 TimeoutStartSec=180
 Restart=always
 RestartSec=10
-# 停服务时连带回收 stdio 子进程
+# Reap stdio child processes together with the service
 KillMode=control-group
 StandardOutput=journal
 StandardError=journal
@@ -106,38 +163,36 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now mcp-prism
 ```
 
-若不希望用 root 运行（更安全），改用**用户级服务**：
+Prefer running as your own user (safer than root)? Use a **user-level** service:
 
 ```bash
 mkdir -p ~/.config/systemd/user
-# 把上面的 [Unit]/[Service]/[Install] 写进 ~/.config/systemd/user/mcp-prism.service
-# 注意改 WorkingDirectory / ExecStart / HOME 为你自己的路径
+# Put the same [Unit]/[Service]/[Install] blocks into ~/.config/systemd/user/mcp-prism.service,
+# adjusting WorkingDirectory / ExecStart / HOME to your own paths.
 systemctl --user daemon-reload
 systemctl --user enable --now mcp-prism
-loginctl enable-linger "$USER"     # 关键：让用户服务在开机时启动（无需登录）
+loginctl enable-linger "$USER"     # required so the user service starts at boot without login
 ```
 
-### 6. 确认服务与自启
+### 6. Confirm service and autostart
 
 ```bash
-systemctl status mcp-prism --no-pager        # 用户级服务改用 systemctl --user
-systemctl is-enabled mcp-prism               # 期望 enabled
-curl -s http://127.0.0.1:8787/health         # 期望 status: ok
-journalctl -u mcp-prism -f                   # 跟踪日志
+systemctl status mcp-prism --no-pager     # use --user for a user-level service
+systemctl is-enabled mcp-prism            # expect: enabled
+curl -s http://127.0.0.1:8787/health
+journalctl -u mcp-prism -f                # follow logs
 ```
 
-> ⚠️ 启动耗时取决于 provider 数量：stdio 子进程串行握手 + 远程端点并发 `tools/list`，几十个 provider 时通常需要 **数十秒**，期间端口尚未监听，属正常现象。
+> Startup can take tens of seconds: stdio children are handshaked sequentially and remote endpoints are enumerated concurrently. The port is not listening until that finishes — this is expected.
 
-### 7. 接入客户端
+### 7. Connect a client
 
-本服务提供**两种工具面**，按你的客户端选择：
+Two tool surfaces are available; pick by client capability:
 
-| 端点 | 工具名形态 | 适用场景 |
+| Endpoint | Tool naming | Use when |
 |---|---|---|
-| `http://127.0.0.1:8787/mcp/{provider_id}` | **原名**，如 `pubmed_search` | 客户端按「服务名 + 工具名」寻址，或想控制上下文体积（单 provider 工具少） |
-| `http://127.0.0.1:8787/mcp` | `{provider}__{tool}`，全量聚合 | 客户端支持懒加载/工具搜索，一次接入拿到全部工具 |
-
-客户端配置示例（JSON，各客户端字段名可能不同）：
+| `http://127.0.0.1:8787/mcp/{provider_id}` | **Original names**, e.g. `pubmed_search` | Your client addresses tools as `server → tool`, or you want a small tool set per source |
+| `http://127.0.0.1:8787/mcp` | `{provider}__{tool}` (aggregate) | Your client supports lazy loading / tool search and you want everything at once |
 
 ```json
 {
@@ -148,297 +203,40 @@ journalctl -u mcp-prism -f                   # 跟踪日志
 }
 ```
 
-> 若开启了 `MCP_PRISM_REQUIRE_CLIENT_KEY=true`，需先用 `/api/v1/admin/wrapped-keys` 签发 key 并在请求头携带（详见 `docs/DEPLOYMENT.md`）。
+> With `MCP_PRISM_REQUIRE_CLIENT_KEY=true`, issue a key via `/api/v1/admin/wrapped-keys` first and send it in the request headers (see `docs/DEPLOYMENT.md`).
 
-### 8. 升级
+### 8. Upgrade
 
 ```bash
 cd "$PRISM_HOME" && git pull && cargo build --release -j2
-sudo systemctl restart mcp-prism   # 用户级：systemctl --user restart mcp-prism
+sudo systemctl restart mcp-prism   # or: systemctl --user restart mcp-prism
 ```
 
----
-
-## 这是什么
-
-**MCP Prism（MCP 灵犀）** 面向 MCP 兼容的 Agent 运行时（如 Cursor、Claude Desktop、OpenClaw 等），在 **一台外网 VPS** 上提供：
-
-- **单一 MCP 接入点**：Agent 侧只需配置 **一个 MCP 服务 + 一把聚合后的 API Key**，不再为几十个工具与代理牵丝攀藤。
-- **高质量多源聚合**：将搜索、金融、学术、地图、政务与商业数据等能力，经适配层汇入同一套协议与响应规范（详见 [完整 API 清单](docs/PRD/2026-03-28-07-20-mcp-pool-rust-architecture-generated-complete-api-list.md)）。
-- **上下文友好**：大量工具定义与路由细节留在服务端；Agent 侧 **embedding / 工具列表占用显著降低**，把 token 留给推理与任务本身。
-- **凭据外置**：各数据源 Key 集中在 VPS 加密管理与轮换；**降低本地配置与代码泄露带来的凭据风险**（对比将密钥散落在本机多 MCP 配置中的模式）。
-
-一句话：**一束请求进入棱镜，按需折射到正确下游；响应规范化后回到 Agent —— 像搜索引擎一样「快查」，又像堡垒一样「少暴露」。**
-
-## 设计哲学
-
-| 理念 | 含义 |
-|------|------|
-| **Prism（棱镜）** | 单一入口，多谱系输出 —— 统一协议下覆盖多类信息源。 |
-| **灵犀** | 轻量智能路由（可选小模型）理解意图、选择适配器；**下游原始数据不二次灌入路由模型**，直接合并给上游 Agent。 |
-| **Rust** | 高并发、低延迟、长期驻留外网服务的工程取向；内存安全与可预期性能利于 1.0 生产部署。 |
-| **信息池** | 适配器池 + 缓存 + 配额 + 观测，形成可演进的数据面，而非一次性脚本集合。 |
-
-## 核心能力（1.0 目标）
-
-- **认证与租户**：聚合 API Key 校验、按客户端限流。
-- **智能路由（可选）**：基于查询类型选择下游 API、并行/串行/降级策略；详见 [PRD §2.2.2](docs/PRD/PRD-mcp-pool-rust-architecture.md)。
-- **适配器池**：搜索、金融、学术、地图、企业与政务等类别的 HTTP/gRPC 适配与 **响应规范化**。
-- **缓存与韧性**：热点缓存、超时重试、健康检查与降级，缓解单点与配额抖动。
-- **可观测性**：结构化日志、指标与追踪 ID，便于在 VPS 上排障。
-
-更完整的功能编号、非功能指标与安全设计见 **[产品需求文档 (PRD)](docs/PRD/PRD-mcp-pool-rust-architecture.md)**。
-
-## 架构一览
+## Architecture
 
 ```text
-Agent (MCP 客户端)
-        │  MCP / HTTPS
+Agent (MCP client)
+        │  MCP over HTTP
         ▼
-┌───────────────────────────────────┐
-│  MCP Prism（Rust，部署于 VPS）      │
-│  鉴权 · 限流 · 路由 · 适配器池 · 缓存 │
-└───────────────────────────────────┘
-        │  多路下游 API（各平台 Key 仅存服务端）
+┌──────────────────────────────────────────────┐
+│  MCP Prism (Rust, single binary)             │
+│  auth · rate limit · routing · adapters · cache│
+└──────────────────────────────────────────────┘
+        │  multiple upstream APIs / MCP endpoints
         ▼
-外部信息源（搜索 / 金融 / 学术 / 政务 / 商业 …）
+External sources (search / finance / academic / maps / government / social …)
 ```
 
-路由层若启用小模型，**仅参与「去哪查」**；**查到的正文/JSON 不再经该模型转发**，以降低延迟与成本，并避免无意义的信息压缩损失。
+Optional LLM-assisted routing only decides **where to query**; upstream payloads are merged and returned directly, never re-generated by the routing model — lower latency, lower cost, no lossy re-compression.
 
-## 文档索引
+## Documentation
 
-| 文档 | 说明 |
-|------|------|
-| [PRD-mcp-pool-rust-architecture.md](docs/PRD/PRD-mcp-pool-rust-architecture.md) | 愿景、架构、功能/非功能需求、安全与里程碑 |
-| [完整 API 清单](docs/PRD/2026-03-28-07-20-mcp-pool-rust-architecture-generated-complete-api-list.md) | 平台 · 官方文档链接 · 数据类型 · 认证与配额摘要（59 类来源调研底稿） |
-| [部署指南](docs/DEPLOYMENT.md) | 环境变量、代理、缓存、容器化与 MCP 传输说明 |
-| [统一 API 文档](docs/api/unified-search.md) | HTTP / MCP 端点、管理接口、工具列表 |
+| Document | Contents |
+|---|---|
+| [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) | Every setting, both provider formats, proxy/timeout pitfalls, troubleshooting table |
+| [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Deployment details, admin console, operational notes |
+| [`AGENTS.md`](AGENTS.md) · [`CLAUDE.md`](CLAUDE.md) | Architecture rules and conventions for contributors/AI agents |
 
-## 配置方式说明
+## License
 
-很多 Node MCP 项目会把服务端配置写进 `config.json`。
-
-**MCP Prism 不是这种模式。**
-
-- **Rust 服务端配置**：使用 `.env` / `.env.local` / 系统环境变量
-- **Agent 客户端配置**：仍然用你所使用的 MCP 客户端自己的配置文件
-
-也就是说：
-
-- `mcp-prism` 这个 Rust 服务本身，**不需要**单独的 `config.json`
-- 如果你的 Cursor / Claude Desktop / OpenClaw / 自研 Agent 需要 JSON 配置，那份 JSON 是**客户端自己的 MCP 配置**，作用是告诉客户端去连哪一个 `mcp-prism` 服务
-
-## 快速开始
-
-### 1. 配置服务端
-
-```bash
-cp .env.example .env
-```
-
-最少需要改这些：
-
-```bash
-MCP_PRISM_HMAC_SECRET=replace-me
-MCP_PRISM_ENCRYPTION_KEY=replace-me
-MCP_PRISM_PROXY_MODE=direct
-BRAVE_API_KEY=...
-TAVILY_API_KEY=...
-```
-
-说明：
-
-- 你**不需要**把所有 provider 的 key 都填满
-- 只填你手里真正有的 key 即可
-- 没填的 provider 会自动变成 unavailable，但服务仍然能启动
-
-### 2. 启动服务
-
-本地直接跑：
-
-```bash
-cargo run -- serve
-```
-
-或者容器方式：
-
-```bash
-docker compose up --build
-```
-
-默认监听：
-
-- `http://127.0.0.1:8787`（MCP / API）
-- `http://127.0.0.1:10950`（管理面板，浏览器直接打开）
-
-管理面板自带 8 个视图（总览 / Provider / stdio 工具 / 工具全览 / Key 管理 / 缓存 / 配置 / 指标），构建细节与回滚见 [部署指南「管理面板」小节](docs/DEPLOYMENT.md#11-管理面板admin-console)。
-
-先确认服务活着：
-
-```bash
-curl http://127.0.0.1:8787/health
-curl http://127.0.0.1:8787/api/v1/providers
-```
-
-### 3. 签发给 Agent 的访问 key
-
-如果你希望另一个 Agent 远程访问你的 MCP Prism，先签发一个 wrapped key：
-
-```bash
-curl -X POST http://127.0.0.1:8787/api/v1/admin/wrapped-keys \
-  -H 'content-type: application/json' \
-  -d '{"client_id":"cursor-prod","ttl_seconds":86400}'
-```
-
-返回结果里的 `token` 就是给 Agent 配的那把聚合 key。
-
-## Agent 接入方式
-
-MCP Prism 当前支持四种传输：
-
-- HTTP JSON-RPC：`POST /mcp`
-- WebSocket：`GET /mcp/ws`
-- SSE：`GET /mcp/sse`
-- stdio：`mcp-prism stdio`
-
-在 Agent 挂载时，MCP Prism 还会主动返回一个**短索引摘要**：
-
-- 放在 `initialize.instructions`
-- 内容只保留“推荐怎么用 + 当前可用能力域 + 各域数量”
-- 不展开长篇 provider 细节，避免撑大模型上下文
-- 自动按客户端和语言偏好输出中英文短版本
-- 可根据客户端提供的 domain hint 优先突出某类能力
-
-如果客户端需要更细的说明，可再按需读取：
-
-- `resources/read`
-- 资源 URI：
-  - `mcp-prism://capability-summary/en`
-  - `mcp-prism://capability-summary/zh`
-
-如果你的客户端支持在 `initialize` 时附加自定义 hint，可以传：
-
-```json
-{
-  "_meta": {
-    "mcpPrism": {
-      "language": "zh-CN",
-      "preferredDomain": "coding"
-    }
-  }
-}
-```
-
-可用的 `preferredDomain` 示例：
-
-- `coding`
-- `research`
-- `finance`
-- `maps`
-- `government`
-
-### 场景 A：服务和 Agent 在同一台机器
-
-这种情况下最简单，直接让客户端用 `stdio` 启动：
-
-```bash
-mcp-prism stdio
-```
-
-如果你的 MCP 客户端是 JSON 配置风格，思路通常是：
-
-```json
-{
-  "mcpServers": {
-    "mcp-prism": {
-      "command": "mcp-prism",
-      "args": ["stdio"]
-    }
-  }
-}
-```
-
-这类配置适合同机部署。
-
-### 场景 B：MCP Prism 部署在 VPS，另一个 Agent 远程访问
-
-这种情况下，Agent 不直接启动 Rust 进程，而是配置一个**远程 MCP 地址**。
-
-你需要把客户端指向以下任一入口：
-
-- `https://your-domain.com/mcp`
-- `wss://your-domain.com/mcp/ws`
-- `https://your-domain.com/mcp/sse`
-
-并在请求头里带上：
-
-```text
-Authorization: Bearer <wrapped-key>
-```
-
-如果你的客户端是 JSON 配置风格，通常会长成下面这种形式：
-
-```json
-{
-  "mcpServers": {
-    "mcp-prism-remote": {
-      "transport": "http",
-      "url": "https://your-domain.com/mcp",
-      "headers": {
-        "Authorization": "Bearer <wrapped-key>"
-      }
-    }
-  }
-}
-```
-
-如果客户端支持 WebSocket，也可以改成：
-
-```json
-{
-  "mcpServers": {
-    "mcp-prism-remote": {
-      "transport": "websocket",
-      "url": "wss://your-domain.com/mcp/ws",
-      "headers": {
-        "Authorization": "Bearer <wrapped-key>"
-      }
-    }
-  }
-}
-```
-
-注意：
-
-- 不同客户端字段名可能不完全一样
-- 但核心信息就三样：
-  - 远程 MCP URL
-  - 传输方式
-  - `Authorization: Bearer <wrapped-key>`
-
-## 什么时候用哪种方式
-
-| 场景 | 推荐方式 |
-|------|----------|
-| 本机开发、同机 Agent | `stdio` |
-| 远程 VPS 给多个 Agent 共用 | HTTP / WebSocket |
-| 客户端只支持流式 HTTP | SSE |
-
-## 一句话理解
-
-- **Rust 服务怎么配**：看 `.env`
-- **Agent 怎么连它**：看你的 MCP 客户端配置文件，把地址指向 `/mcp`、`/mcp/ws` 或 `/mcp/sse`
-- **Node 常见的 `config.json` 替代物**：在这个项目里不是服务端配置，而是 Agent 客户端自己的 MCP 连接配置
-
-## 品牌物料
-
-- Logo 源文件：`materials/mcp-prism-logo.png`（棱镜折射光谱意象，适用于 README、演示与浅色/深色背景排版）。
-
-## 许可与贡献
-
-许可协议与贡献指南随 1.0 代码发布补充；在此之前欢迎通过 Issue 讨论适配器优先级与部署场景。
-
----
-
-**MCP Prism** — *Refract many sources. Expose one door.*
+See [LICENSE](LICENSE).
