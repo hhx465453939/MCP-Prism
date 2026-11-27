@@ -110,6 +110,30 @@ pub async fn serve(config: AppConfig) -> AppResult<()> {
     let addr = format!("{}:{}", config.server.host, config.server.port)
         .parse::<SocketAddr>()
         .map_err(|err| AppError::Config(err.to_string()))?;
+    // CHG-20261126: 端口先 bind、再初始化 provider。
+    // 初始化约 60~90s（16 个 stdio 串行握手 + 21 个远程 tools/list）；若端口未监听，
+    // 客户端（pi / openclaw）启动瞬间即拿到 ECONNREFUSED，表现为 `mcp-prism: failed: fetch failed`。
+    // 提前 bind 后，初始化期间的连接在内核 listen backlog 排队，初始化完成由 axum::serve 接续处理。
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?;
+
+    // 管理面板双地址绑定（ADR-05）：同一 build_router 语义同时服务两个端口，
+    // 面板端口与 MCP/API 端口共享进程内同一运行时（reload 等状态变更即时可见）。
+    let admin_listener = if config.server.admin_port > 0 {
+        let admin_addr = format!("{}:{}", config.server.host, config.server.admin_port)
+            .parse::<SocketAddr>()
+            .map_err(|err| AppError::Config(err.to_string()))?;
+        Some((
+            admin_addr,
+            tokio::net::TcpListener::bind(admin_addr)
+                .await
+                .map_err(|err| AppError::Internal(err.to_string()))?,
+        ))
+    } else {
+        None
+    };
+
     let app_runtime = AppRuntime::from_config(config.clone())?;
     app_runtime.stdio.init(&config).await; // 拉起 stdio 型 MCP provider（透传工具）
     app_runtime.service.init_remote_tools().await; // CHG-20261124: 索引远程 MCP 工具（tools/list 保真）
@@ -120,23 +144,12 @@ pub async fn serve(config: AppConfig) -> AppResult<()> {
         sse_hub: Arc::new(SseSessionHub::default()),
     });
     let app = build_router(state);
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|err| AppError::Internal(err.to_string()))?;
 
-    // 管理面板双地址绑定（ADR-05）：同一 build_router 语义同时服务两个端口，
-    // 面板端口与 MCP/API 端口共享进程内同一运行时（reload 等状态变更即时可见）。
-    if config.server.admin_port > 0 {
-        let admin_addr = format!("{}:{}", config.server.host, config.server.admin_port)
-            .parse::<SocketAddr>()
-            .map_err(|err| AppError::Config(err.to_string()))?;
-        let admin_listener = tokio::net::TcpListener::bind(admin_addr)
-            .await
-            .map_err(|err| AppError::Internal(err.to_string()))?;
+    if let Some((admin_addr, admin_listener)) = admin_listener {
         let admin_app = app.clone();
         tracing::info!(
             host = %config.server.host,
-            port = config.server.admin_port,
+            port = admin_addr.port(),
             "mcp-prism admin console listening"
         );
         tokio::spawn(async move {
