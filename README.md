@@ -149,7 +149,9 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 Environment=HOME=/root
 TimeoutStartSec=180
 Restart=always
-RestartSec=10
+# Restart quickly after a crash: the port is bound before provider init,
+# so a fresh start is reachable within milliseconds (CHG-20261126).
+RestartSec=3
 # Reap stdio child processes together with the service
 KillMode=control-group
 StandardOutput=journal
@@ -183,7 +185,14 @@ curl -s http://127.0.0.1:8787/health
 journalctl -u mcp-prism -f                # follow logs
 ```
 
-> Startup can take tens of seconds: stdio children are handshaked sequentially and remote endpoints are enumerated concurrently. The port is not listening until that finishes — this is expected.
+> The port starts listening **immediately** on boot; provider initialisation still takes tens of seconds
+> (stdio children are handshaked sequentially, remote endpoints enumerated concurrently) but it happens
+> *after* the bind, so connections made during that window queue in the kernel listen backlog and are
+> served once init completes. Clients see a slow first response, not `ECONNREFUSED` / `fetch failed`.
+> Client-side request timeout should therefore be >= 90s (e.g. 120s). Note that nothing is served
+> from that backlog until init finishes — the first request may simply wait, it will not get a partial
+> `tools/list`. If a provider fails to come up, it shows as `unavailable` after init rather than
+> blocking the whole surface.
 
 ### 7. Connect a client
 

@@ -153,7 +153,9 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 Environment=HOME=/root
 TimeoutStartSec=180
 Restart=always
-RestartSec=10
+# 崩溃后快速重启：端口在 provider 初始化前已 bind，
+# 新进程毫秒级即可连上（CHG-20261126）。
+RestartSec=3
 # 停服务时连带回收 stdio 子进程
 KillMode=control-group
 StandardOutput=journal
@@ -187,7 +189,9 @@ curl -s http://127.0.0.1:8787/health         # 期望 status: ok
 journalctl -u mcp-prism -f                   # 跟踪日志
 ```
 
-> ⚠️ 启动耗时取决于 provider 数量：stdio 子进程串行握手 + 远程端点并发 `tools/list`，几十个 provider 时通常需要 **数十秒**，期间端口尚未监听，属正常现象。
+> ✅ **端口在启动第一秒就已监听**：provider 初始化仍在 bind 之后进行（stdio 子进程串行握手 + 远程端点并发 `tools/list`，几十个 provider 时约需数十秒），此期间的连接会进入内核 listen backlog 排队，初始化完成后由 `axum::serve` 接续处理。客户端表现为**首次响应慢**，而不是 `ECONNREFUSED` / `fetch failed`。
+>
+> 由此两条推论：① 客户端请求超时应 ≥90s（建议 120s）；② 排队期间的请求**不会被提前处理**，`axum::serve` 在初始化完成后才开接，所以不会拿到「不完整」的 `tools/list`；某个 provider 起不来只会在初始化后显示为 `unavailable`，不阻塞整个工具面。
 
 ### 7. 接入客户端
 
