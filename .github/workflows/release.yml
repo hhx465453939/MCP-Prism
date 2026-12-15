@@ -65,21 +65,25 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
             archive: tar.gz
             cross: false
+            rustflags: "-C target-cpu=x86-64"
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
             archive: tar.gz
             cross: true
+            rustflags: ""
           - target: aarch64-apple-darwin
             os: macos-15
             archive: tar.gz
             cross: false
+            rustflags: ""
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
             cross: false
+            rustflags: ""
     steps:
       - uses: actions/checkout@v4
       - name: Install aarch64 cross linker
@@ -118,6 +122,10 @@ jobs:
           echo "TAG=v${VERSION}" >> "$GITHUB_ENV"
       - name: Build release binary
         shell: bash
+        env:
+          # Keep the Linux x86_64 binary runnable on older CPUs (e.g. Sandy Bridge
+          # hosts without AVX2/BMI2). Newer rustc defaults can raise the baseline.
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package tar.gz
         if: matrix.archive == 'tar.gz'
