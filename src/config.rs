@@ -17,6 +17,12 @@ pub struct RemoteMcpServerConfig {
     #[serde(default)]
     pub title: Option<String>,
     pub url: String,
+    /// CHG-20261215-M3：主上游不可达（连接失败/超时/非 2xx）时自动回退的备用 URL（可选）。
+    #[serde(default)]
+    pub fallback_url: Option<String>,
+    /// CHG-20261215-M3：仅主上游启用（内网 EasyTier 直连使用自签/主机名证书，IP 访问需跳过校验）。
+    #[serde(default)]
+    pub danger_accept_invalid_certs: bool,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
@@ -35,7 +41,51 @@ fn default_remote_rpm() -> f64 {
     60.0
 }
 
+/// 远程 MCP 配置文件的默认路径（[`CHG-20261204`](tasks/CHG-20261204-prism-token-gateway) M9）。
+///
+/// 迁移前它们被硬挤在 `.env` 的 `MCP_PRISM_REMOTE_MCP_SERVERS_B64`（base64 黑盒）里，
+/// Web 端无法编辑、运维无法直接看、改一个 URL 要重新 base64 编码。
+/// 现在改为明文 JSON（`0600`，`config/prism/` 已 gitignore），`.env` 里的旧值
+/// **保留不删**，作为一键回滚底。
+pub fn remote_providers_path() -> String {
+    env_first(&["MCP_PRISM_REMOTE_PROVIDERS_FILE"])
+        .unwrap_or_else(|| "config/prism/remote_providers.json".to_string())
+}
+
+/// 读取远程 MCP：优先明文 JSON 文件；文件不存在但 `.env` 有值 → 自动导出并落盘。
 pub fn parse_remote_mcp_servers() -> Vec<RemoteMcpServerConfig> {
+    let path = remote_providers_path();
+
+    // 1) 文件优先
+    if let Ok(content) = std::fs::read_to_string(&path)
+        && let Ok(list) = serde_json::from_str::<Vec<RemoteMcpServerConfig>>(&content)
+    {
+        return list
+            .into_iter()
+            .filter(|server| !server.url.trim().is_empty())
+            .collect();
+    }
+
+    // 2) 回落 `.env`（旧机制），成功后尽量导出一份明文文件
+    let servers = parse_remote_mcp_servers_from_env();
+    if !servers.is_empty() {
+        match write_remote_providers(&path, &servers) {
+            Ok(()) => tracing::info!(
+                path = %path,
+                count = servers.len(),
+                "remote MCP providers exported to plaintext json (one-time migration)"
+            ),
+            Err(error) => tracing::warn!(
+                path = %path,
+                "failed to export remote MCP providers: {error} (env fallback still active)"
+            ),
+        }
+    }
+    servers
+}
+
+/// 从 `.env` 解析远程 MCP（旧机制，保留为导出源与回滚底）。
+fn parse_remote_mcp_servers_from_env() -> Vec<RemoteMcpServerConfig> {
     let raw = env_first(&["MCP_PRISM_REMOTE_MCP_SERVERS"]).unwrap_or_default();
     let raw = if raw.trim().is_empty() {
         env_first(&["MCP_PRISM_REMOTE_MCP_SERVERS_B64"])
@@ -65,6 +115,48 @@ pub fn parse_remote_mcp_servers() -> Vec<RemoteMcpServerConfig> {
     }
 }
 
+/// 把远程 MCP 写成明文 JSON（`0600`，temp + rename 原子替换）。
+///
+/// 返回的路径已落盘；失败只 warn 不阻断启动（`.env` 回滚底仍有效）。
+pub fn write_remote_providers(
+    path: &str,
+    servers: &[RemoteMcpServerConfig],
+) -> AppResult<()> {
+    use std::{io::Write, path::Path};
+
+    let target = Path::new(path);
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| AppError::Config(format!("create {}: {err}", parent.display())))?;
+    }
+    let body = serde_json::to_string_pretty(servers)?;
+    let temp = target.with_extension("json.tmp");
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temp)
+            .map_err(|err| AppError::Config(format!("open {}: {err}", temp.display())))?;
+        file.write_all(body.as_bytes())
+            .and_then(|_| file.write_all(b"\n"))
+            .and_then(|_| file.sync_all())
+            .map_err(|err| AppError::Config(format!("write {}: {err}", temp.display())))?;
+    }
+    std::fs::rename(&temp, target)
+        .map_err(|err| AppError::Config(format!("rename to {}: {err}", target.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub server: ServerConfig,
@@ -82,8 +174,15 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn load() -> AppResult<Self> {
-        let _ = dotenvy::from_filename(".env");
-        let _ = dotenvy::from_filename(".env.local");
+        // CHG-20261204 M9：必须用 `*_override` 变体。
+        //
+        // `dotenvy::from_filename` 的行为是「**不覆盖**进程已有环境变量」，于是：
+        //   ① systemd 单元里已经设过的键（如 `MCP_PRISM_REQUEST_TIMEOUT_MS`）永远以单元为准；
+        //   ② 进程内 `config/reload` 时，改过的 `.env` 完全读不到新值（热重载形同虚设）。
+        // 改为 override 后，`.env` 是唯一可信源，改完 reload 即生效。
+        // 注：`.env` 里只放 `MCP_PRISM_*` 与上游 API Key，不涉及 PATH 等进程关键变量，覆盖安全。
+        let _ = dotenvy::from_filename_override(".env");
+        let _ = dotenvy::from_filename_override(".env.local");
 
         Ok(Self {
             server: ServerConfig::from_env(),
@@ -189,6 +288,8 @@ pub struct AuthConfig {
     pub encryption_key: SecretString,
     pub require_client_key: bool,
     pub trust_stdio_transport: bool,
+    /// 静态令牌库文件（CHG-20261204）。默认 `config/prism/tokens.json`（0600，gitignore）。
+    pub tokens_file: String,
 }
 
 impl AuthConfig {
@@ -202,6 +303,8 @@ impl AuthConfig {
             ),
             require_client_key: env_bool(&["MCP_PRISM_REQUIRE_CLIENT_KEY"]).unwrap_or(false),
             trust_stdio_transport: env_bool(&["MCP_PRISM_TRUST_STDIO_TRANSPORT"]).unwrap_or(true),
+            tokens_file: env_first(&["MCP_PRISM_TOKENS_FILE"])
+                .unwrap_or_else(|| "config/prism/tokens.json".to_string()),
         }
     }
 }
@@ -725,7 +828,7 @@ impl LogFormat {
 /// 新增/移除 stdio MCP 只需编辑该文件 + 重启 prism，无需重编译。
 /// `search_capable=true` 的 provider 接入 `unified_search`（supports/execute 映射搜索）；
 /// `search_capable=false` 的 provider 仅做**工具透传**（tools/list 聚合 + tools/call 转发）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct StdioProviderConfig {
     pub id: String,
     pub title: String,
@@ -839,6 +942,105 @@ pub fn env_bool(keys: &[&str]) -> Option<bool> {
     env_first(keys).map(|raw| matches!(raw.as_str(), "1" | "true" | "TRUE" | "yes" | "on"))
 }
 
+/// 把 stdio provider 列表写回 JSON（`0600`，temp + rename 原子替换）。
+///
+/// 供 M12「新增/编辑 MCP」使用：写完后再对该 provider 做单项热重启即可生效。
+pub fn write_stdio_providers(
+    path: &str,
+    providers: &[StdioProviderConfig],
+) -> AppResult<()> {
+    use std::{io::Write, path::Path};
+
+    let target = Path::new(path);
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| AppError::Config(format!("create {}: {err}", parent.display())))?;
+    }
+    let body = serde_json::to_string_pretty(providers)?;
+    let temp = target.with_extension("json.tmp");
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temp)
+            .map_err(|err| AppError::Config(format!("open {}: {err}", temp.display())))?;
+        file.write_all(body.as_bytes())
+            .and_then(|_| file.write_all(b"\n"))
+            .and_then(|_| file.sync_all())
+            .map_err(|err| AppError::Config(format!("write {}: {err}", temp.display())))?;
+    }
+    std::fs::rename(&temp, target)
+        .map_err(|err| AppError::Config(format!("rename to {}: {err}", target.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// stdio provider 配置文件路径（与 `load_all` 同一套 env 解析）。
+pub fn stdio_providers_path() -> String {
+    env_first(&["MCP_PRISM_STDIO_PROVIDERS_FILE"])
+        .unwrap_or_else(|| "config/prism/stdio_providers.json".to_string())
+}
+
 pub fn env_parse<T: FromStr>(keys: &[&str]) -> Option<T> {
     env_first(keys).and_then(|raw| raw.parse::<T>().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_rt() {
+        // M9：远程 MCP 从 .env Base64 迁出后，必须能原子落盘且权限 0600。
+        let dir = std::env::temp_dir().join(format!("prism-remote-test-{}", std::process::id()));
+        let path = dir.join("remote_providers.json");
+        let path_str = path.to_string_lossy().to_string();
+
+        let servers = vec![RemoteMcpServerConfig {
+            id: "probe".to_string(),
+            title: Some("Probe".to_string()),
+            url: "https://example.invalid/mcp".to_string(),
+            fallback_url: Some("https://fallback.example.invalid/mcp".to_string()),
+            danger_accept_invalid_certs: false,
+            headers: BTreeMap::new(),
+            search_types: vec![],
+            search_tool: None,
+            query_arg: None,
+            limit_arg: None,
+            rpm: 60.0,
+        }];
+        write_remote_providers(&path_str, &servers).expect("write");
+
+        assert!(path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "remote MCP holds credentials, must be 0600");
+        }
+
+        let raw = std::fs::read_to_string(&path).expect("read");
+        let parsed: Vec<RemoteMcpServerConfig> = serde_json::from_str(&raw).expect("parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "probe");
+    }
+
+    #[test]
+    fn remote_path_default() {
+        // 默认路径必须落在 config/prism/ 下（已 gitignore）
+        let default = remote_providers_path();
+        assert!(
+            default.contains("config/prism/"),
+            "default path should live under config/prism/, got: {default}"
+        );
+    }
 }

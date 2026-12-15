@@ -21,6 +21,12 @@ pub struct AppMetrics {
     search_latency: Histogram,
 }
 
+impl Default for AppMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AppMetrics {
     pub fn new() -> Self {
         let registry = Arc::new(Mutex::new(Registry::default()));

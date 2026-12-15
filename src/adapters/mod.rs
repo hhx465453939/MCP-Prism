@@ -10,7 +10,7 @@ mod openalex;
 mod openfda;
 mod pubmed;
 mod remote_mcp;
-mod stdio;
+pub mod stdio;
 mod stdio_search;
 mod tavily;
 mod zhipu;

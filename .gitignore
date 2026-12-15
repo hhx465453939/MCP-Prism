@@ -21,3 +21,6 @@ tasks/
 # 管理面板前端
 frontend/node_modules/
 frontend/dist/
+frontend/out/
+frontend/.next/
+frontend/*.tsbuildinfo

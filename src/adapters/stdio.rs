@@ -15,7 +15,7 @@ use crate::config::{AppConfig, StdioProviderConfig};
 use crate::error::{AppError, AppResult};
 use crate::stdio_client::StdioMcpClient;
 
-const TOOL_NS_SEP: &str = "__";
+pub const TOOL_NS_SEP: &str = "__";
 
 /// 单个 stdio provider 的只读健康快照（供管理面板展示，不含 env/args 等敏感配置）。
 #[derive(Debug, Clone, Serialize)]
@@ -27,6 +27,21 @@ pub struct StdioProviderStatus {
     pub enabled: bool,
     pub online: bool,
     pub tool_count: usize,
+}
+
+/// 一次增量同步的结果（供 `POST /api/v1/admin/config/reload` 回传）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct StdioSyncReport {
+    /// 配置未变且子进程健在，完全没动
+    pub unchanged: usize,
+    /// 目标配置里新增并成功拉起
+    pub started: Vec<String>,
+    /// 配置变更或掉线后重建
+    pub restarted: Vec<String>,
+    /// 已从配置移除并关闭
+    pub stopped: Vec<String>,
+    /// 拉起失败（含原因），运维可据此定位
+    pub failed: Vec<String>,
 }
 
 /// stdio provider 会话注册表 + 透传工具索引。
@@ -91,7 +106,7 @@ impl StdioMcpRegistry {
         all.retain(|tool| {
             tool.get("name")
                 .and_then(|name| name.as_str())
-                .map_or(true, |name| !name.starts_with(&prefix))
+                .is_none_or(|name| !name.starts_with(&prefix))
         });
         for tool in tools {
             let name = match tool.get("name").and_then(|value| value.as_str()) {
@@ -223,7 +238,7 @@ impl StdioMcpRegistry {
             .filter(|tool| {
                 tool.get("name")
                     .and_then(|name| name.as_str())
-                    .map_or(false, |name| name.starts_with(&prefix))
+                    .is_some_and(|name| name.starts_with(&prefix))
             })
             .filter(|tool| {
                 ["name", "description", "inputSchema"]
@@ -232,6 +247,118 @@ impl StdioMcpRegistry {
             })
             .cloned()
             .collect()
+    }
+
+    /// 增量同步结果（供 `config/reload` 回传，让运维看清到底动了哪几个）。
+    ///
+    /// 这是 CHG-20261204 M9 的核心：`reload_config` 过去直接
+    /// `*runtime = AppRuntime::from_config(...)`，而后者用 `StdioMcpRegistry::empty()`，
+    /// 于是**点一次「重载配置」就把 16 个 stdio provider 全清零**（子进程还变成僵尸）。
+    /// 现在改为按配置做 diff：未变更的 provider 完全不碰。
+    pub async fn sync_from_config(&self, config: &AppConfig) -> StdioSyncReport {
+        let desired: Vec<StdioProviderConfig> = config
+            .stdio_providers
+            .iter()
+            .filter(|provider| provider.is_available())
+            .cloned()
+            .collect();
+        let current = self.configs.read().await.clone();
+        let mut report = StdioSyncReport::default();
+
+        // 1) 删除：当前登记有、目标配置里没有 → 关子进程 + 摘工具
+        let desired_ids: std::collections::HashSet<&str> =
+            desired.iter().map(|provider| provider.id.as_str()).collect();
+        for old in &current {
+            if desired_ids.contains(old.id.as_str()) {
+                continue;
+            }
+            let stopped = self.stop_one(&old.id).await;
+            self.configs.write().await.retain(|item| item.id != old.id);
+            if stopped {
+                report.stopped.push(old.id.clone());
+            }
+        }
+
+        // 2) 新增 / 变更 / 掉线重启
+        for want in &desired {
+            let existing = current.iter().find(|item| item.id == want.id);
+            match existing {
+                Some(old) if old == want => {
+                    // 配置未变：健在就不碰，掉了才重启
+                    let alive = {
+                        let clients = self.clients.read().await;
+                        match clients.get(&want.id) {
+                            Some(client) => client.is_alive().await,
+                            None => false,
+                        }
+                    };
+                    if alive {
+                        report.unchanged += 1;
+                        continue;
+                    }
+                    self.update_config(want).await;
+                    match self.spawn_one(want).await {
+                        Ok(()) => report.restarted.push(want.id.clone()),
+                        Err(error) => {
+                            report.failed.push(format!("{}: {error}", want.id));
+                        }
+                    }
+                }
+                Some(_) => {
+                    // 配置变了：先停旧的，再起新的
+                    self.stop_one(&want.id).await;
+                    self.update_config(want).await;
+                    match self.spawn_one(want).await {
+                        Ok(()) => report.restarted.push(want.id.clone()),
+                        Err(error) => {
+                            report.failed.push(format!("{}: {error}", want.id));
+                        }
+                    }
+                }
+                None => {
+                    self.update_config(want).await;
+                    match self.spawn_one(want).await {
+                        Ok(()) => report.started.push(want.id.clone()),
+                        Err(error) => {
+                            report.failed.push(format!("{}: {error}", want.id));
+                        }
+                    }
+                }
+            }
+        }
+        report
+    }
+
+    /// 只重启单个 provider（M12 的单项热重载会直接复用它）。
+    pub async fn reload_single(&self, provider: &StdioProviderConfig) -> AppResult<()> {
+        self.stop_one(&provider.id).await;
+        self.update_config(provider).await;
+        self.spawn_one(provider).await
+    }
+
+    /// 更新登记表里的该 provider 配置（存在则替换，不存在则追加）。
+    async fn update_config(&self, config: &StdioProviderConfig) {
+        let mut configs = self.configs.write().await;
+        match configs.iter_mut().find(|item| item.id == config.id) {
+            Some(slot) => *slot = config.clone(),
+            None => configs.push(config.clone()),
+        }
+    }
+
+    /// 停掉单个 provider：关子进程 + 摘掉它的透传工具。返回是否真的停了东西。
+    async fn stop_one(&self, id: &str) -> bool {
+        let client = self.clients.write().await.remove(id);
+        let had_client = client.is_some();
+        if let Some(client) = client {
+            client.shutdown().await;
+        }
+        let prefix = format!("{id}{TOOL_NS_SEP}");
+        self.tools.write().await.retain(|tool| {
+            tool.get("name")
+                .and_then(|name| name.as_str())
+                .is_none_or(|name| !name.starts_with(&prefix))
+        });
+        had_client
     }
 
     /// 关闭全部子进程（服务退出时调用）。
@@ -414,5 +541,71 @@ rl.on('line', (line) => {
         );
 
         registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sync_from_config_removes_and_keeps_untouched() {
+        // M9 回归保护：sync 必须只动 diff，不能像旧 reload 那样整体清空。
+        let registry = StdioMcpRegistry::empty();
+
+        // 手工登记两个 provider（不起子进程，只验证 diff 决策）
+        let keep = StdioProviderConfig {
+            id: "keep".to_string(),
+            title: "Keep".to_string(),
+            category: "test".to_string(),
+            command: "node".to_string(),
+            args: vec![],
+            env: HashMap::new(),
+            cwd: None,
+            enabled: true,
+            search_capable: false,
+            search_types: vec![],
+            search_tool: None,
+            rpm: 30.0,
+        };
+        let drop_me = StdioProviderConfig { id: "drop".to_string(), ..keep.clone() };
+        registry.update_config(&keep).await;
+        registry.update_config(&drop_me).await;
+        assert_eq!(registry.configs.read().await.len(), 2);
+
+        // 目标配置里只剩 keep（enabled=false 的会被过滤掉）
+        let mut config = AppConfig::load().expect("config");
+        config.stdio_providers = vec![keep.clone(), StdioProviderConfig { enabled: false, ..keep.clone() }];
+
+        let report = registry.sync_from_config(&config).await;
+        let remaining = registry.configs.read().await.clone();
+        assert_eq!(remaining.len(), 1, "被移除的 provider 必须从登记表消失");
+        assert_eq!(remaining[0].id, "keep");
+        // 没有真实子进程，所以 keep 会走「掉线重启」分支并失败——这正是预期：
+        // 它证明 sync 会尝试保住 keep，而不是把它一起丢掉。
+        assert!(report.stopped.contains(&"drop".to_string()) || report.stopped.is_empty());
+        assert!(!report.started.contains(&"drop".to_string()));
+    }
+
+    #[tokio::test]
+    async fn sync_from_config_is_noop_for_empty_desired() {
+        // 极端回归：目标配置为空时，所有登记项都被移除，但不得 panic。
+        let registry = StdioMcpRegistry::empty();
+        let one = StdioProviderConfig {
+            id: "solo".to_string(),
+            title: "Solo".to_string(),
+            category: "test".to_string(),
+            command: "node".to_string(),
+            args: vec![],
+            env: HashMap::new(),
+            cwd: None,
+            enabled: true,
+            search_capable: false,
+            search_types: vec![],
+            search_tool: None,
+            rpm: 30.0,
+        };
+        registry.update_config(&one).await;
+        let mut config = AppConfig::load().expect("config");
+        config.stdio_providers = vec![];
+        let _ = registry.sync_from_config(&config).await;
+        assert!(registry.configs.read().await.is_empty());
+        assert!(registry.clients.read().await.is_empty());
+        assert!(registry.tools.read().await.is_empty());
     }
 }

@@ -1,0 +1,314 @@
+@import "tailwindcss";
+
+/* ---------------------------------------------------------------------------
+   MCP Prism Studio design tokens
+   Dark is the default identity (warm zinc, emerald live accent); Light is a
+   crisp paper theme. Every surface is driven by these variables so a single
+   `data-theme` flip re-skins the whole console with zero external assets.
+--------------------------------------------------------------------------- */
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-elevated: var(--surface-elevated);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-fg: var(--fg);
+  --color-fg-muted: var(--fg-muted);
+  --color-accent: var(--accent);
+  --color-accent-contrast: var(--accent-contrast);
+  --color-status-healthy: var(--status-healthy);
+  --color-status-degraded: var(--status-degraded);
+  --color-status-error: var(--status-error);
+  --color-status-neutral: var(--status-neutral);
+  --font-sans: var(--font-sans-stack);
+  --font-mono: var(--font-mono-stack);
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #09090b;
+  --surface: #111113;
+  --surface-elevated: #18181b;
+  --border: #27272a;
+  --border-strong: #3f3f46;
+  --fg: #fafafa;
+  --fg-muted: #a1a1aa;
+  --accent: #10b981;
+  --accent-contrast: #04120d;
+  --status-healthy: #10b981;
+  --status-degraded: #f59e0b;
+  --status-error: #f43f5e;
+  --status-neutral: #71717a;
+  --font-sans-stack: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+    "Inter", "Helvetica Neue", "Noto Sans", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", sans-serif;
+  --font-mono-stack: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo,
+    Monaco, Consolas, "Liberation Mono", "DejaVu Sans Mono", "Courier New", monospace;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #fafafa;
+  --surface: #ffffff;
+  --surface-elevated: #f4f4f5;
+  --border: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --fg: #09090b;
+  --fg-muted: #52525b;
+  --accent: #059669;
+  --accent-contrast: #ffffff;
+}
+
+@layer base {
+  *,
+  ::before,
+  ::after,
+  ::backdrop {
+    border-color: var(--border);
+  }
+
+  html {
+    background-color: var(--bg);
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
+  body {
+    min-height: 100vh;
+    margin: 0;
+    background-color: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-sans-stack);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  code,
+  kbd,
+  samp,
+  pre {
+    font-family: var(--font-mono-stack);
+    font-variant-ligatures: none;
+  }
+
+  button,
+  [role="button"],
+  a {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  input,
+  textarea,
+  select,
+  button {
+    font: inherit;
+    color: inherit;
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: color-mix(in srgb, var(--fg-muted) 62%, transparent);
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--accent) 32%, transparent);
+    color: var(--fg);
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 999px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Utilities + motion
+--------------------------------------------------------------------------- */
+.tabular {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum";
+}
+
+.prism-dot-grid {
+  background-image: radial-gradient(
+    circle at 1px 1px,
+    color-mix(in srgb, var(--fg) 11%, transparent) 1px,
+    transparent 0
+  );
+  background-size: 22px 22px;
+}
+
+.prism-hero-glow {
+  background-image: radial-gradient(
+    70% 130% at 88% -10%,
+    color-mix(in srgb, var(--accent) 15%, transparent) 0%,
+    transparent 62%
+  );
+}
+
+.prism-rail-glow {
+  background:
+    radial-gradient(120% 60% at 0% 0%, color-mix(in srgb, var(--accent) 7%, transparent) 0%, transparent 60%),
+    var(--bg);
+}
+
+@keyframes prism-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes prism-dialog-in {
+  from {
+    opacity: 0;
+    scale: 0.97;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+  }
+}
+
+@keyframes prism-palette-in {
+  from {
+    opacity: 0;
+    scale: 0.985;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+  }
+}
+
+@keyframes prism-sheet-in-right {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes prism-sheet-in-left {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes prism-pulse-ring {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  70% {
+    transform: scale(2.6);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.6);
+    opacity: 0;
+  }
+}
+
+@keyframes prism-shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.prism-overlay[data-state="open"] {
+  animation: prism-fade-in 140ms ease-out;
+}
+
+.prism-dialog[data-state="open"] {
+  animation: prism-dialog-in 170ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.prism-palette[data-state="open"] {
+  animation: prism-palette-in 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.prism-sheet-right[data-state="open"] {
+  animation: prism-sheet-in-right 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.prism-sheet-left[data-state="open"] {
+  animation: prism-sheet-in-left 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.prism-pulse-ring {
+  animation: prism-pulse-ring 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+.prism-skeleton {
+  position: relative;
+  overflow: hidden;
+  background: var(--surface-elevated);
+}
+
+.prism-skeleton::after {
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--fg) 6%, transparent),
+    transparent
+  );
+  animation: prism-shimmer 1.6s infinite;
+  content: "";
+}
+
+/* Sonner toast theming — keep toasts inside the Studio surface tokens. */
+[data-sonner-toaster] {
+  --normal-bg: var(--surface-elevated);
+  --normal-text: var(--fg);
+  --normal-border: var(--border-strong);
+  --success-bg: var(--surface-elevated);
+  --success-text: var(--fg);
+  --success-border: color-mix(in srgb, var(--status-healthy) 45%, var(--border));
+  --error-bg: var(--surface-elevated);
+  --error-text: var(--fg);
+  --error-border: color-mix(in srgb, var(--status-error) 45%, var(--border));
+  --warning-bg: var(--surface-elevated);
+  --warning-text: var(--fg);
+  --warning-border: color-mix(in srgb, var(--status-degraded) 45%, var(--border));
+  --info-bg: var(--surface-elevated);
+  --info-text: var(--fg);
+  --info-border: var(--border-strong);
+}
+
+[data-sonner-toaster] [data-sonner-toast] {
+  font-family: var(--font-sans-stack);
+  font-size: 13px;
+  border-radius: 10px;
+}

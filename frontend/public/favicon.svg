@@ -1,9 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="7" fill="#0F1B26"/>
-  <path d="M9 6 L23 6 L16 16 Z" fill="#4DA3FF"/>
-  <rect x="5" y="17" width="3" height="10" rx="1.5" fill="#35C28A"/>
-  <rect x="10" y="17" width="3" height="10" rx="1.5" fill="#46C0A8"/>
-  <rect x="15" y="17" width="3" height="10" rx="1.5" fill="#4DA3FF"/>
-  <rect x="20" y="17" width="3" height="10" rx="1.5" fill="#E3A63D"/>
-  <rect x="25" y="17" width="2" height="10" rx="1" fill="#E05E4F"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <style>
+    .bg { fill: #09090B; }
+    .ring { stroke: #3F3F46; }
+    .prism { fill: #10B981; }
+    .beam-a { stroke: #FAFAFA; }
+    .beam-b { stroke: #F59E0B; }
+    @media (prefers-color-scheme: light) {
+      .bg { fill: #FFFFFF; }
+      .ring { stroke: #D4D4D8; }
+      .prism { fill: #059669; }
+      .beam-a { stroke: #09090B; }
+      .beam-b { stroke: #D97706; }
+    }
+  </style>
+  <rect width="64" height="64" rx="14" class="bg"/>
+  <rect x="0.5" y="0.5" width="63" height="63" rx="13.5" fill="none" stroke-width="1" class="ring"/>
+  <path d="M31 12 L49 43 H13 Z" fill="none" stroke="currentColor" stroke-width="0" />
+  <path d="M32 22 L43 41 H21 Z" class="prism"/>
+  <path d="M31 12 L49 43 H13 Z" fill="none" stroke="#10B981" stroke-width="3.5" stroke-linejoin="round"/>
+  <path d="M43 35 L56 38" stroke-width="3" stroke-linecap="round" class="beam-a"/>
+  <path d="M43 39 L57 46" stroke-width="3" stroke-linecap="round" class="beam-b"/>
+  <path d="M43 43 L54 53" stroke-width="3" stroke-linecap="round" class="beam-a" opacity=".55"/>
 </svg>

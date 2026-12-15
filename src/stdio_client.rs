@@ -17,6 +17,21 @@ use crate::error::{AppError, AppResult};
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// CHG-20261215-M3：stdio 请求超时可由环境变量 MCP_PRISM_STDIO_TIMEOUT_MS 覆盖。
+/// 8GB/机械盘主机上重启后十几个 stdio provider 串行初始化（每个可能 25–30s），
+/// 默认 30s 容易在磁盘繁忙时误超时；设置 180000 更稳。
+fn request_timeout() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        std::env::var("MCP_PRISM_STDIO_TIMEOUT_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|ms| *ms >= 1000)
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_REQUEST_TIMEOUT)
+    })
+}
+
 /// 一个 stdio MCP server 子进程的 JSON-RPC 会话。
 pub struct StdioMcpClient {
     provider_id: String,
@@ -24,6 +39,59 @@ pub struct StdioMcpClient {
     stdin: Mutex<ChildStdin>,
     next_id: Mutex<u64>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+}
+
+/// 每个 stdio provider 的 stderr 环形缓冲（最近 N 行）。
+///
+/// 原来子进程 stderr 直接 `inherit` 到 prism 日志，排障要在几万行 journalctl 里翻；
+/// 现在按 provider 各留一份，`GET /api/v1/admin/mcp-servers/{id}/logs` 直接取。
+const STDERR_LINES: usize = 200;
+
+static STDERR_BUFFERS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<String>>>,
+> = std::sync::OnceLock::new();
+
+fn stderr_buffers() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, std::collections::VecDeque<String>>,
+> {
+    STDERR_BUFFERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 记录一行 stderr（供后台读取任务调用）。
+pub fn push_stderr(provider_id: &str, line: String) {
+    let Ok(mut guard) = stderr_buffers().lock() else {
+        return;
+    };
+    let buffer = guard
+        .entry(provider_id.to_string())
+        .or_insert_with(|| std::collections::VecDeque::with_capacity(STDERR_LINES));
+    if buffer.len() >= STDERR_LINES {
+        buffer.pop_front();
+    }
+    buffer.push_back(line);
+}
+
+/// 取某个 provider 的最近 stderr 行（旧 → 新）。
+pub fn tail_stderr(provider_id: &str, limit: usize) -> Vec<String> {
+    let Ok(guard) = stderr_buffers().lock() else {
+        return Vec::new();
+    };
+    let Some(buffer) = guard.get(provider_id) else {
+        return Vec::new();
+    };
+    let take = limit.min(buffer.len());
+    buffer
+        .iter()
+        .skip(buffer.len() - take)
+        .cloned()
+        .collect()
+}
+
+/// 清空某个 provider 的 stderr 缓冲（重启时调用，避免新旧混杂）。
+pub fn clear_stderr(provider_id: &str) {
+    if let Ok(mut guard) = stderr_buffers().lock() {
+        guard.remove(provider_id);
+    }
 }
 
 impl StdioMcpClient {
@@ -35,7 +103,7 @@ impl StdioMcpClient {
             .envs(&config.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit()); // 子进程 stderr 透出到 prism 日志，便于排障
+            .stderr(Stdio::piped());
         if let Some(cwd) = &config.cwd {
             command.current_dir(cwd);
         }
@@ -48,6 +116,21 @@ impl StdioMcpClient {
         let stdout = child.stdout.take().ok_or_else(|| {
             AppError::Internal(format!("stdio MCP '{}' stdout not available", config.id))
         })?;
+        // stderr：后台按行收进该 provider 的环形缓冲（同时写一条 debug 日志）
+        if let Some(stderr) = child.stderr.take() {
+            let provider_id = config.id.clone();
+            clear_stderr(&provider_id);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    push_stderr(&provider_id, line.clone());
+                    tracing::debug!(provider = %provider_id, "{}", line);
+                }
+            });
+        }
 
         let client = Self {
             provider_id: config.id.clone(),
@@ -140,7 +223,7 @@ impl StdioMcpClient {
             })?;
         }
 
-        let result = match tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, receiver).await {
+        let result = match tokio::time::timeout(request_timeout(), receiver).await {
             Ok(Ok(value)) => value,
             Ok(Err(_)) => {
                 return Err(AppError::Internal(format!(
@@ -153,7 +236,7 @@ impl StdioMcpClient {
                 return Err(AppError::Internal(format!(
                     "stdio MCP '{}' request {method} timed out after {}s",
                     self.provider_id,
-                    DEFAULT_REQUEST_TIMEOUT.as_secs()
+                    request_timeout().as_secs()
                 )));
             }
         };

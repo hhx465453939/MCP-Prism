@@ -1,6 +1,6 @@
 [package]
 name = "mcp-prism"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Rust MCP aggregation pool with proxy-aware routing and optional small-model planning."
@@ -20,6 +20,7 @@ dotenvy = "0.15"
 futures = "0.3"
 hex = "0.4"
 hmac = "0.12"
+if-addrs = "0.13"
 prometheus-client = "0.23"
 rand = "0.9"
 redis = { version = "0.32", features = ["tokio-comp"] }
