@@ -363,7 +363,7 @@ impl StdioMcpRegistry {
 
     /// 关闭全部子进程（服务退出时调用）。
     pub async fn shutdown(&self) {
-        for (_, client) in self.clients.read().await.iter() {
+        for client in self.clients.read().await.values() {
             client.shutdown().await;
         }
     }
